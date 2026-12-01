@@ -4182,6 +4182,506 @@ class TestHookFailoverAuditDualPersistence(unittest.TestCase):
                 self.assertFalse((vdir / "cache" / "failover_state.json").exists())
 
 
+class TestHookSchemaDriftFailOpen(unittest.TestCase):
+    """Tests for Ticket 04: Systemic Fail-Open on Schema Drift in PreInvocation Hook."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.base_path = Path(self.temp_dir.name)
+        self.vault_dir = self.base_path / ".antigravity-vault"
+        self.gemini_dir = self.base_path / ".gemini"
+        self.legacy_root = self.base_path / ".agy-cli-manager"
+        self.proc_dir = self.base_path / "proc"
+        self.proc_dir.mkdir(parents=True, exist_ok=True)
+        self.engine = AgySwitchEngine(
+            vault_dir=self.vault_dir,
+            gemini_dir=self.gemini_dir,
+            legacy_root=self.legacy_root,
+            proc_dir=self.proc_dir,
+        )
+        self.engine.set_auto_switch(True)
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def _register_accounts(self, names: list[str], active: str) -> None:
+        for acc_name in names:
+            acc_dir = self.vault_dir / "accounts" / acc_name
+            acc_dir.mkdir(parents=True, exist_ok=True)
+            (acc_dir / "token.json").write_text(
+                json.dumps({
+                    "token": {
+                        "access_token": f"tok_{acc_name}",
+                        "refresh_token": f"ref_{acc_name}",
+                        "token_type": "Bearer",
+                        "expiry": "2026-10-05T12:00:00Z",
+                    },
+                    "auth_method": "oauth",
+                    "id_token": _make_jwt(f"{acc_name}@example.com"),
+                }),
+                encoding="utf-8",
+            )
+        self.engine.set_active_name(active)
+
+    def _write_quota_cache(self, accounts: dict[str, dict[str, object]], root_ts: float) -> Path:
+        cache_dir = self.vault_dir / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / "last_known_quota.json"
+        cache_file.write_text(
+            json.dumps({"timestamp": root_ts, "accounts": accounts}),
+            encoding="utf-8",
+        )
+        return cache_file
+
+    def test_schema_drift_tier2_fails_open_and_skips_tier3(self) -> None:
+        """[HOOK-SCHEMA-001] Tier 2 schema drift immediately fails open and skips Tier 3 probing/evaluation/switching."""
+        import io
+        from agy_switch import QuotaClient, RotationEngine, handle_pre_invocation_hook
+
+        self._register_accounts(["primary-acc", "standby-acc"], active="primary-acc")
+        now_ts = 1700030000.0
+        expired_ts = now_ts - 600.0
+        self._write_quota_cache(
+            {
+                "primary-acc": {"cached_at": expired_ts, "gemini": {"quota": 60, "reset_time": int(now_ts + 3600)}},
+                "standby-acc": {"cached_at": expired_ts, "gemini": {"quota": 95, "reset_time": int(now_ts + 3600)}},
+            },
+            root_ts=expired_ts,
+        )
+
+        # Subtest 1: explicit error_type="schema" returned by fetch_account_quota
+        with self.subTest(variant="payload_error_type"):
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AGY_VAULT_DIR", None)
+                with patch("time.time", return_value=now_ts):
+                    with patch(
+                        "agy_switch.fetch_account_quota",
+                        return_value=(
+                            "primary-acc",
+                            {"error": "Quota Gating Drift: missing Gemini Models...", "error_type": "schema"},
+                        ),
+                    ):
+                        with patch("agy_switch.fetch_all_accounts_quota") as mock_fetch_all:
+                            with patch.object(RotationEngine, "evaluate", autospec=True) as mock_eval:
+                                with patch.object(self.engine, "switch_tokens", wraps=self.engine.switch_tokens) as spy_switch:
+                                    with patch("sys.stdin", io.StringIO(json.dumps({"modelName": "gemini-2.5-pro"}))):
+                                        out_capture = io.StringIO()
+                                        err_capture = io.StringIO()
+                                        with patch("sys.stdout", out_capture), patch("sys.stderr", err_capture):
+                                            ret = handle_pre_invocation_hook(self.engine)
+
+            self.assertEqual(ret, 0)
+            self.assertEqual(json.loads(out_capture.getvalue()), {})
+            self.assertEqual(self.engine.get_active_name(), "primary-acc")
+            self.assertIn("primary-acc", err_capture.getvalue())
+            self.assertIn("AGY_QUOTA_USER_AGENT", err_capture.getvalue())
+            mock_fetch_all.assert_not_called()
+            mock_eval.assert_not_called()
+            spy_switch.assert_not_called()
+
+        # Subtest 2: client.last_error_type == "schema" fallback when payload omits error_type
+        with self.subTest(variant="client_last_error_type"):
+            def _probe_setting_client_attr(
+                engine_arg: object,
+                acc_arg: object,
+                client: object = None,
+            ) -> tuple[str, dict[str, object]]:
+                if client is not None:
+                    setattr(client, "last_error", "Quota Gating Drift via client attribute")
+                    setattr(client, "last_error_type", "schema")
+                return "primary-acc", {}
+
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AGY_VAULT_DIR", None)
+                with patch("time.time", return_value=now_ts):
+                    with patch("agy_switch.fetch_account_quota", side_effect=_probe_setting_client_attr):
+                        with patch("agy_switch.fetch_all_accounts_quota") as mock_fetch_all:
+                            with patch.object(RotationEngine, "evaluate", autospec=True) as mock_eval:
+                                with patch.object(self.engine, "switch_tokens", wraps=self.engine.switch_tokens) as spy_switch:
+                                    with patch("sys.stdin", io.StringIO(json.dumps({"modelName": "gemini-2.5-pro"}))):
+                                        out_capture = io.StringIO()
+                                        err_capture = io.StringIO()
+                                        with patch("sys.stdout", out_capture), patch("sys.stderr", err_capture):
+                                            ret = handle_pre_invocation_hook(self.engine)
+
+            self.assertEqual(ret, 0)
+            self.assertEqual(json.loads(out_capture.getvalue()), {})
+            self.assertEqual(self.engine.get_active_name(), "primary-acc")
+            self.assertIn("primary-acc", err_capture.getvalue())
+            self.assertIn("AGY_QUOTA_USER_AGENT", err_capture.getvalue())
+            mock_fetch_all.assert_not_called()
+            mock_eval.assert_not_called()
+            spy_switch.assert_not_called()
+            _ = QuotaClient  # keep reference explicit
+
+    def test_schema_drift_low_stale_active_cache_with_higher_standby_fails_open(self) -> None:
+        """[HOOK-SCHEMA-002] Low stale active cache (8%) with higher standby cache (18%) still fails open on schema drift."""
+        import io
+        from agy_switch import RotationEngine, handle_pre_invocation_hook
+
+        self._register_accounts(["acc1", "acc2"], active="acc1")
+        now_ts = 1700031000.0
+        stale_ts = now_ts - 900.0
+        self._write_quota_cache(
+            {
+                "acc1": {"cached_at": stale_ts, "gemini": {"quota": 8, "reset_time": int(now_ts + 3600)}},
+                "acc2": {"cached_at": stale_ts, "gemini": {"quota": 18, "reset_time": int(now_ts + 3600)}},
+            },
+            root_ts=stale_ts,
+        )
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGY_VAULT_DIR", None)
+            with patch("time.time", return_value=now_ts):
+                with patch(
+                    "agy_switch.fetch_account_quota",
+                    return_value=(
+                        "acc1",
+                        {"error": "Quota Gating Drift: missing Gemini Models", "error_type": "schema"},
+                    ),
+                ):
+                    with patch("agy_switch.fetch_all_accounts_quota") as mock_fetch_all:
+                        with patch.object(RotationEngine, "evaluate", autospec=True) as mock_eval:
+                            with patch.object(self.engine, "switch_tokens", wraps=self.engine.switch_tokens) as spy_switch:
+                                with patch("sys.stdin", io.StringIO(json.dumps({"modelName": "gemini-2.5-pro"}))):
+                                    out_capture = io.StringIO()
+                                    err_capture = io.StringIO()
+                                    with patch("sys.stdout", out_capture), patch("sys.stderr", err_capture):
+                                        ret = handle_pre_invocation_hook(self.engine)
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(json.loads(out_capture.getvalue()), {})
+        self.assertEqual(self.engine.get_active_name(), "acc1")
+        self.assertIn("acc1", err_capture.getvalue())
+        self.assertIn("AGY_QUOTA_USER_AGENT", err_capture.getvalue())
+        mock_fetch_all.assert_not_called()
+        mock_eval.assert_not_called()
+        spy_switch.assert_not_called()
+
+    def test_schema_drift_never_quarantines_audits_enqueues_reload_or_evicts_cache(self) -> None:
+        """[HOOK-SCHEMA-ERR-001] Schema drift never mutates failover_state.json, watch.log, pending_reload.json, or evicts active cache."""
+        import io
+        from agy_switch import handle_pre_invocation_hook
+
+        self._register_accounts(["primary-acc", "standby-acc"], active="primary-acc")
+        now_ts = 1700032000.0
+        stale_ts = now_ts - 600.0
+        initial_cache = {
+            "primary-acc": {"cached_at": stale_ts, "gemini": {"quota": 12, "reset_time": int(now_ts + 3600)}},
+            "standby-acc": {"cached_at": stale_ts, "gemini": {"quota": 80, "reset_time": int(now_ts + 3600)}},
+        }
+
+        for preset_empty_failover in (False, True):
+            with self.subTest(preset_empty_failover=preset_empty_failover):
+                quota_file = self._write_quota_cache(initial_cache, root_ts=stale_ts)
+                failover_file = self.vault_dir / "cache" / "failover_state.json"
+                if preset_empty_failover:
+                    failover_file.write_text(json.dumps({}), encoding="utf-8")
+                elif failover_file.exists():
+                    failover_file.unlink()
+                watch_log = self.vault_dir / "watch.log"
+                if watch_log.exists():
+                    watch_log.unlink()
+                pending_reload_file = self.vault_dir / "cache" / "pending_reload.json"
+                if pending_reload_file.exists():
+                    pending_reload_file.unlink()
+
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("AGY_VAULT_DIR", None)
+                    with patch("time.time", return_value=now_ts):
+                        with patch(
+                            "agy_switch.fetch_account_quota",
+                            return_value=(
+                                "primary-acc",
+                                {"error": "Quota Gating Drift: missing Gemini Models", "error_type": "schema"},
+                            ),
+                        ):
+                            with patch("agy_switch.fetch_all_accounts_quota") as mock_fetch_all:
+                                with patch("sys.stdin", io.StringIO(json.dumps({"modelName": "gemini-2.5-pro"}))):
+                                    out_capture = io.StringIO()
+                                    err_capture = io.StringIO()
+                                    with patch("sys.stdout", out_capture), patch("sys.stderr", err_capture):
+                                        ret = handle_pre_invocation_hook(self.engine)
+
+                self.assertEqual(ret, 0)
+                self.assertEqual(json.loads(out_capture.getvalue()), {})
+                mock_fetch_all.assert_not_called()
+
+                if preset_empty_failover:
+                    self.assertTrue(failover_file.is_file())
+                    state_data = json.loads(failover_file.read_text(encoding="utf-8"))
+                    self.assertNotIn("last_failover", state_data)
+                    self.assertNotIn("primary-acc", state_data.get("auth_errors", {}))
+                else:
+                    self.assertFalse(failover_file.exists(), "failover_state.json must not be created on schema drift")
+
+                self.assertFalse(watch_log.exists(), "watch.log must receive zero failover lines")
+                self.assertFalse(pending_reload_file.exists(), "pending_reload.json must not be created on schema drift")
+
+                persisted_cache = json.loads(quota_file.read_text(encoding="utf-8"))
+                self.assertIn("primary-acc", persisted_cache.get("accounts", {}))
+                self.assertEqual(persisted_cache["accounts"]["primary-acc"]["gemini"]["quota"], 12)
+
+    def test_schema_drift_repeated_invocations_remain_idempotent(self) -> None:
+        """[HOOK-SCHEMA-EDGE-001] Repeated PreInvocation invocations during sustained HTTP 200 {'groups': []} drift stay idempotent."""
+        import io
+        from agy_switch import handle_pre_invocation_hook
+
+        self._register_accounts(["primary-acc", "standby-acc"], active="primary-acc")
+        now_ts = 1700033000.0
+        stale_ts = now_ts - 600.0
+        self._write_quota_cache(
+            {
+                "standby-acc": {"cached_at": stale_ts, "gemini": {"quota": 90, "reset_time": int(now_ts + 3600)}},
+            },
+            root_ts=stale_ts,
+        )
+
+        class _FakeResponse:
+            status = 200
+
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def read(self) -> bytes:
+                return self._payload
+
+            def __enter__(self) -> "_FakeResponse":
+                return self
+
+            def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+                return False
+
+        def _fake_urlopen(req: object, timeout: float = 2.0) -> _FakeResponse:
+            _ = req, timeout
+            return _FakeResponse(json.dumps({"groups": []}).encode("utf-8"))
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGY_VAULT_DIR", None)
+            with patch("time.time", return_value=now_ts):
+                with patch("urllib.request.urlopen", side_effect=_fake_urlopen) as mock_urlopen:
+                    with patch.object(self.engine, "switch_tokens", wraps=self.engine.switch_tokens) as spy_switch:
+                        for turn in range(3):
+                            with patch("sys.stdin", io.StringIO(json.dumps({"modelName": "gemini-2.5-pro"}))):
+                                out_capture = io.StringIO()
+                                err_capture = io.StringIO()
+                                with patch("sys.stdout", out_capture), patch("sys.stderr", err_capture):
+                                    ret = handle_pre_invocation_hook(self.engine)
+
+                            self.assertEqual(ret, 0, f"Turn {turn + 1} must exit 0")
+                            self.assertEqual(json.loads(out_capture.getvalue()), {})
+                            self.assertEqual(self.engine.get_active_name(), "primary-acc")
+                            self.assertIn("primary-acc", err_capture.getvalue())
+                            self.assertIn("AGY_QUOTA_USER_AGENT", err_capture.getvalue())
+
+        self.assertEqual(spy_switch.call_count, 0)
+        self.assertGreaterEqual(mock_urlopen.call_count, 3)
+        self.assertFalse((self.vault_dir / "cache" / "failover_state.json").exists())
+        self.assertFalse((self.vault_dir / "watch.log").exists())
+        self.assertFalse((self.vault_dir / "cache" / "pending_reload.json").exists())
+
+    def test_schema_drift_preserves_existing_auth_quarantine_for_other_accounts(self) -> None:
+        """[HOOK-SCHEMA-EDGE-002] Schema drift (including ' SCHEMA ' variants) preserves pre-existing auth_errors quarantine."""
+        import io
+        from agy_switch import handle_pre_invocation_hook
+
+        self._register_accounts(["primary-acc", "revoked-standby"], active="primary-acc")
+        now_ts = 1700034000.0
+        cache_dir = self.vault_dir / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        failover_file = cache_dir / "failover_state.json"
+        initial_failover_state = {
+            "auth_errors": {
+                "revoked-standby": {
+                    "timestamp": now_ts - 120.0,
+                    "error": "HTTP 403 Forbidden",
+                    "error_type": "auth",
+                }
+            }
+        }
+
+        for error_type_variant in (" SCHEMA ", "Schema", "schema\n"):
+            with self.subTest(error_type_variant=error_type_variant):
+                failover_file.write_text(json.dumps(initial_failover_state), encoding="utf-8")
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("AGY_VAULT_DIR", None)
+                    with patch("time.time", return_value=now_ts):
+                        with patch(
+                            "agy_switch.fetch_account_quota",
+                            return_value=(
+                                "primary-acc",
+                                {"error": "Quota Gating Drift: missing Gemini Models", "error_type": error_type_variant},
+                            ),
+                        ):
+                            with patch("agy_switch.fetch_all_accounts_quota") as mock_fetch_all:
+                                with patch.object(self.engine, "switch_tokens", wraps=self.engine.switch_tokens) as spy_switch:
+                                    with patch("sys.stdin", io.StringIO(json.dumps({"modelName": "gemini-2.5-pro"}))):
+                                        out_capture = io.StringIO()
+                                        err_capture = io.StringIO()
+                                        with patch("sys.stdout", out_capture), patch("sys.stderr", err_capture):
+                                            ret = handle_pre_invocation_hook(self.engine)
+
+                self.assertEqual(ret, 0)
+                self.assertEqual(json.loads(out_capture.getvalue()), {})
+                self.assertEqual(self.engine.get_active_name(), "primary-acc")
+                mock_fetch_all.assert_not_called()
+                spy_switch.assert_not_called()
+
+                after_state = json.loads(failover_file.read_text(encoding="utf-8"))
+                self.assertEqual(after_state, initial_failover_state)
+                self.assertIn("revoked-standby", after_state["auth_errors"])
+                self.assertNotIn("primary-acc", after_state["auth_errors"])
+
+    def test_schema_drift_adversarial_payload_and_stale_client_edge_cases(self) -> None:
+        """Adversarial edge cases: None/non-dict payload, omitted error_type, stale client attr on valid/HTTP-403/exception probes."""
+        import io
+        from agy_switch import QuotaClient, handle_pre_invocation_hook
+
+        self._register_accounts(["primary-acc", "standby-acc"], active="primary-acc")
+        now_ts = 1700035000.0
+        expired_ts = now_ts - 600.0
+
+        # 1. None, non-dict, and error-without-error_type payloads fall back to client.last_error_type
+        for label, returned_payload in (
+            ("none_payload", None),
+            ("non_dict_payload", "unexpected-string"),
+            ("error_without_error_type", {"error": "Missing Gemini Models"}),
+        ):
+            with self.subTest(case=label):
+                def _probe_client_schema(
+                    engine_arg: object,
+                    acc_arg: object,
+                    client: object = None,
+                    payload: object = returned_payload,
+                ) -> tuple[str, object]:
+                    _ = engine_arg, acc_arg
+                    if client is not None:
+                        setattr(client, "last_error", "Quota Gating Drift via client")
+                        setattr(client, "last_error_type", " SCHEMA ")
+                    return "primary-acc", payload
+
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("AGY_VAULT_DIR", None)
+                    with patch("time.time", return_value=now_ts):
+                        with patch("agy_switch.fetch_account_quota", side_effect=_probe_client_schema):
+                            with patch("agy_switch.fetch_all_accounts_quota") as mock_fetch_all:
+                                with patch("sys.stdin", io.StringIO(json.dumps({"modelName": "gemini-2.5-pro"}))):
+                                    out_capture = io.StringIO()
+                                    err_capture = io.StringIO()
+                                    with patch("sys.stdout", out_capture), patch("sys.stderr", err_capture):
+                                        ret = handle_pre_invocation_hook(self.engine)
+
+                self.assertEqual(ret, 0)
+                self.assertEqual(json.loads(out_capture.getvalue()), {})
+                self.assertEqual(self.engine.get_active_name(), "primary-acc")
+                mock_fetch_all.assert_not_called()
+                stderr_text = err_capture.getvalue()
+                self.assertIn("primary-acc", stderr_text)
+                self.assertIn("AGY_QUOTA_USER_AGENT", stderr_text)
+                for secret in ("tok_primary-acc", "ref_primary-acc", "tok_standby-acc", "ref_standby-acc"):
+                    self.assertNotIn(secret, stderr_text)
+
+        # 2. Valid quota payload with empty/None error metadata must NOT trigger schema fail-open on stale client.last_error_type
+        with self.subTest(case="valid_quota_with_stale_client_error_type"):
+            def _probe_valid_with_stale_client(
+                engine_arg: object,
+                acc_arg: object,
+                client: object = None,
+            ) -> tuple[str, dict[str, object]]:
+                _ = engine_arg, acc_arg
+                if client is not None:
+                    setattr(client, "last_error_type", "schema")
+                return "primary-acc", {
+                    "gemini": {"quota": 80, "reset_time": int(now_ts + 3600)},
+                    "error": None,
+                    "error_type": "  ",
+                }
+
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AGY_VAULT_DIR", None)
+                with patch("time.time", return_value=now_ts):
+                    with patch("agy_switch.fetch_account_quota", side_effect=_probe_valid_with_stale_client):
+                        with patch("sys.stdin", io.StringIO(json.dumps({"modelName": "gemini-2.5-pro"}))):
+                            out_capture = io.StringIO()
+                            err_capture = io.StringIO()
+                            with patch("sys.stdout", out_capture), patch("sys.stderr", err_capture):
+                                ret = handle_pre_invocation_hook(self.engine)
+
+            self.assertEqual(ret, 0)
+            self.assertEqual(json.loads(out_capture.getvalue()), {})
+            self.assertNotIn("schema/User-Agent drift", err_capture.getvalue())
+            self.assertIn("healthy (80%)", err_capture.getvalue())
+
+        # 3. HTTP 403 error payload (without error_type) must NOT be hijacked by stale client.last_error_type == "schema"
+        with self.subTest(case="http_403_not_hijacked_by_stale_client_schema"):
+            self._write_quota_cache(
+                {"primary-acc": {"cached_at": expired_ts, "gemini": {"quota": 50, "reset_time": int(now_ts + 3600)}}},
+                root_ts=expired_ts,
+            )
+
+            def _probe_http_403_with_stale_client(
+                engine_arg: object,
+                acc_arg: object,
+                client: object = None,
+            ) -> tuple[str, dict[str, object]]:
+                _ = engine_arg, acc_arg
+                if client is not None:
+                    setattr(client, "last_error_type", "schema")
+                return "primary-acc", {"error": "HTTP 403 Forbidden", "code": 403}
+
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AGY_VAULT_DIR", None)
+                with patch("time.time", return_value=now_ts):
+                    with patch("agy_switch.fetch_account_quota", side_effect=_probe_http_403_with_stale_client):
+                        with patch(
+                            "agy_switch.fetch_all_accounts_quota",
+                            return_value={"standby-acc": {"gemini": {"quota": 90, "reset_time": int(now_ts + 3600)}}},
+                        ):
+                            with patch("sys.stdin", io.StringIO(json.dumps({"modelName": "gemini-2.5-pro"}))):
+                                out_capture = io.StringIO()
+                                err_capture = io.StringIO()
+                                with patch("sys.stdout", out_capture), patch("sys.stderr", err_capture):
+                                    ret = handle_pre_invocation_hook(self.engine)
+
+            self.assertEqual(ret, 0)
+            self.assertEqual(self.engine.get_active_name(), "standby-acc")
+            output = json.loads(out_capture.getvalue())
+            self.assertIn("Auto-rotated to **standby-acc**", output["injectSteps"][0]["ephemeralMessage"])
+            self.assertNotIn("schema/User-Agent drift", err_capture.getvalue())
+
+        # 4. Raised exception must NOT be hijacked by stale client.last_error_type == "schema"
+        with self.subTest(case="raised_exception_not_hijacked_by_stale_client_schema"):
+            self._register_accounts(["primary-acc", "standby-acc"], active="primary-acc")
+            self._write_quota_cache(
+                {"primary-acc": {"cached_at": expired_ts, "gemini": {"quota": 75, "reset_time": int(now_ts + 3600)}}},
+                root_ts=expired_ts,
+            )
+
+            class _StaleSchemaClient(QuotaClient):
+                def __init__(self, timeout: float = 2.0, engine: object = None) -> None:
+                    super().__init__(timeout=timeout, engine=engine)
+                    self.last_error_type = "schema"
+
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AGY_VAULT_DIR", None)
+                with patch("time.time", return_value=now_ts):
+                    with patch("agy_switch.QuotaClient", _StaleSchemaClient):
+                        with patch("agy_switch.fetch_account_quota", side_effect=TimeoutError("Network down")):
+                            with patch("agy_switch.fetch_all_accounts_quota") as mock_fetch_all:
+                                with patch("sys.stdin", io.StringIO(json.dumps({"modelName": "gemini-2.5-pro"}))):
+                                    out_capture = io.StringIO()
+                                    err_capture = io.StringIO()
+                                    with patch("sys.stdout", out_capture), patch("sys.stderr", err_capture):
+                                        ret = handle_pre_invocation_hook(self.engine)
+
+            self.assertEqual(ret, 0)
+            self.assertEqual(json.loads(out_capture.getvalue()), {})
+            mock_fetch_all.assert_not_called()
+            stderr_text = err_capture.getvalue()
+            self.assertNotIn("schema/User-Agent drift", stderr_text)
+            self.assertIn("network error", stderr_text)
+
+
 if __name__ == "__main__":
     unittest.main()
 
