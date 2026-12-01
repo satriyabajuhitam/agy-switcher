@@ -30,6 +30,12 @@ from agy_switch import (
     fetch_all_accounts_quota,
     resolve_quota_endpoint,
 )
+from agy_switcher.telemetry import (
+    DEFAULT_QUOTA_USER_AGENT,
+    resolve_fallback_quota_endpoint,
+    resolve_quota_user_agent,
+    run_quota_pipeline,
+)
 
 
 class TestQuotaClient(unittest.TestCase):
@@ -1363,10 +1369,32 @@ class TestQuotaClient(unittest.TestCase):
 
     def test_quota_client_init_endpoints(self):
         """Verify QuotaClient.__init__ wires primary and fallback endpoints correctly."""
-        # Default client has daily primary and cloudcode fallback
-        qc = QuotaClient(cache_dir=self.cache_dir)
-        self.assertEqual(qc.quota_endpoint, DEFAULT_QUOTA_ENDPOINT)
-        self.assertEqual(qc.fallback_quota_endpoint, DEFAULT_FALLBACK_QUOTA_ENDPOINT)
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {
+                "AGY_CLOUD_CODE_ENDPOINT",
+                "CLOUD_CODE_ENDPOINT",
+                "AGY_FALLBACK_CLOUD_CODE_ENDPOINT",
+            }
+        }
+        # Default client uses daily primary and disables cross-env fallback (None)
+        with patch.dict(os.environ, clean_env, clear=True):
+            qc = QuotaClient(cache_dir=self.cache_dir)
+            self.assertEqual(qc.quota_endpoint, DEFAULT_QUOTA_ENDPOINT)
+            self.assertIsNone(qc.fallback_quota_endpoint)
+            self.assertEqual(
+                DEFAULT_FALLBACK_QUOTA_ENDPOINT,
+                "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+            )
+
+            # Explicit opt-in with DEFAULT_FALLBACK_QUOTA_ENDPOINT retains cross-env fallback
+            qc_opt_in = QuotaClient(
+                cache_dir=self.cache_dir,
+                fallback_quota_endpoint=DEFAULT_FALLBACK_QUOTA_ENDPOINT,
+            )
+            self.assertEqual(qc_opt_in.quota_endpoint, DEFAULT_QUOTA_ENDPOINT)
+            self.assertEqual(qc_opt_in.fallback_quota_endpoint, DEFAULT_FALLBACK_QUOTA_ENDPOINT)
 
         # When primary matches fallback, fallback is disabled (None)
         qc_same = QuotaClient(
@@ -2270,6 +2298,477 @@ class TestPreflightAuthProbe(unittest.TestCase):
         listed_recovered = {acc["name"]: acc for acc in self.engine.list_accounts()["accounts"]}
         self.assertNotIn("auth_error", listed_recovered["automator"])
         self.assertIn("auth_error", listed_recovered["other-acc"])
+
+
+class TestQuotaUaAffinityAndCachePropagation(unittest.TestCase):
+    """Behavior tests for configurable User-Agent, endpoint affinity, and cached_at propagation."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.base_path = Path(self.temp_dir.name)
+        self.vault_dir = self.base_path / ".antigravity-vault"
+        self.gemini_dir = self.base_path / ".gemini"
+        self.legacy_root = self.base_path / ".agy-cli-manager"
+        self.proc_dir = self.base_path / "proc"
+        self.cache_dir = self.vault_dir / "cache"
+        self.vault_dir.mkdir(parents=True, mode=0o700)
+        self.gemini_dir.mkdir(parents=True, mode=0o700)
+        self.legacy_root.mkdir(parents=True, mode=0o700)
+        self.proc_dir.mkdir(parents=True, mode=0o700)
+
+        from agy_switcher.vault import AgySwitchEngine
+
+        self.engine = AgySwitchEngine(
+            vault_dir=self.vault_dir,
+            gemini_dir=self.gemini_dir,
+            legacy_root=self.legacy_root,
+            proc_dir=self.proc_dir,
+        )
+        self.valid_quota_payload = {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {
+                            "bucketId": "five_hour",
+                            "remainingFraction": 0.9,
+                            "resetTime": "2026-12-01T12:00:00Z",
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def _clean_env(self) -> dict[str, str]:
+        return {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {
+                "AGY_QUOTA_USER_AGENT",
+                "AGY_FALLBACK_CLOUD_CODE_ENDPOINT",
+                "AGY_CLOUD_CODE_ENDPOINT",
+                "CLOUD_CODE_ENDPOINT",
+            }
+        }
+
+    def _write_account_token(
+        self,
+        alias: str,
+        *,
+        access_token: str = "ya29.valid_tok",
+        refresh_token: str = "1//valid_refresh_tok",
+        expiry: str = "2099-01-01T00:00:00Z",
+    ) -> None:
+        acc_dir = self.engine.accounts_dir / alias
+        acc_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        token_payload: dict[str, Any] = {
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "token_type": "Bearer",
+            "expiry": expiry,
+        }
+        payload = {
+            "token": token_payload,
+            "auth_method": "oauth",
+            "id_token_email": f"{alias}@example.com",
+        }
+        (acc_dir / "token.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def _mock_http_ok(self, payload: dict[str, Any] | None = None) -> MagicMock:
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(payload or self.valid_quota_payload).encode("utf-8")
+        resp.__enter__.return_value = resp
+        return resp
+
+    def test_ua_affinity_001_default_user_agent_zero_subprocess(self) -> None:
+        """[UA-AFFINITY-001] Default User-Agent antigravity/hub/2.24.0 transmitted with zero subprocess overhead."""
+        self.assertEqual(DEFAULT_QUOTA_USER_AGENT, "antigravity/hub/2.24.0")
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            with (
+                patch("subprocess.run", side_effect=AssertionError("subprocess.run must not be called")),
+                patch("subprocess.Popen", side_effect=AssertionError("subprocess.Popen must not be called")),
+                patch("subprocess.check_output", side_effect=AssertionError("subprocess.check_output must not be called")),
+                patch("subprocess.check_call", side_effect=AssertionError("subprocess.check_call must not be called")),
+                patch("urllib.request.urlopen", return_value=self._mock_http_ok()) as mock_urlopen,
+            ):
+                client = QuotaClient(timeout=2.0, cache_dir=self.cache_dir)
+                self.assertEqual(client.user_agent, "antigravity/hub/2.24.0")
+                res = client.fetch_quota("valid-access-token")
+
+        self.assertIn("gemini", res)
+        self.assertEqual(mock_urlopen.call_count, 1)
+        req = mock_urlopen.call_args[0][0]
+        self.assertEqual(req.get_header("User-agent"), "antigravity/hub/2.24.0")
+        self.assertNotEqual(req.get_header("User-agent"), "Antigravity/2.5.5")
+
+    def test_ua_affinity_002_env_and_constructor_user_agent_priority(self) -> None:
+        """[UA-AFFINITY-002] AGY_QUOTA_USER_AGENT env var and explicit constructor user_agent override default."""
+        base_env = self._clean_env()
+        with patch.dict(os.environ, {**base_env, "AGY_QUOTA_USER_AGENT": "  antigravity/cli/1.5.18  "}, clear=True):
+            self.assertEqual(resolve_quota_user_agent(), "antigravity/cli/1.5.18")
+            with patch("urllib.request.urlopen", return_value=self._mock_http_ok()) as mock_urlopen:
+                client_env = QuotaClient(cache_dir=self.cache_dir)
+                client_env.fetch_quota("valid-access-token")
+            req_env = mock_urlopen.call_args[0][0]
+            self.assertEqual(req_env.get_header("User-agent"), "antigravity/cli/1.5.18")
+
+        with patch.dict(os.environ, {**base_env, "AGY_QUOTA_USER_AGENT": "antigravity/cli/1.5.18"}, clear=True):
+            self.assertEqual(
+                resolve_quota_user_agent("  antigravity/hub/2.25.0  "),
+                "antigravity/hub/2.25.0",
+            )
+            with patch("urllib.request.urlopen", return_value=self._mock_http_ok()) as mock_urlopen:
+                client_arg = QuotaClient(cache_dir=self.cache_dir, user_agent="antigravity/hub/2.25.0")
+                client_arg.fetch_quota("valid-access-token")
+            req_arg = mock_urlopen.call_args[0][0]
+            self.assertEqual(req_arg.get_header("User-agent"), "antigravity/hub/2.25.0")
+
+    def test_ua_affinity_003_default_disables_cross_env_fallback(self) -> None:
+        """[UA-AFFINITY-003] Same-Environment Endpoint Affinity disables default cross-environment fallback."""
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            self.assertIsNone(resolve_fallback_quota_endpoint())
+            client = QuotaClient(cache_dir=self.cache_dir)
+            self.assertEqual(client.quota_endpoint, DEFAULT_QUOTA_ENDPOINT)
+            self.assertIsNone(client.fallback_quota_endpoint)
+            self.assertEqual(
+                DEFAULT_FALLBACK_QUOTA_ENDPOINT,
+                "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+            )
+
+    def test_ua_affinity_004_opt_in_fallback_via_arg_and_env(self) -> None:
+        """[UA-AFFINITY-004] Opt-in fallback enabled via constructor arg or AGY_FALLBACK_CLOUD_CODE_ENDPOINT."""
+        base_env = self._clean_env()
+
+        # Case 1: explicit constructor arg with HTTP 503 on primary
+        with patch.dict(os.environ, base_env, clear=True):
+            client_arg = QuotaClient(
+                cache_dir=self.cache_dir,
+                fallback_quota_endpoint="https://cloudcode-pa.googleapis.com",
+            )
+            err_503 = urllib.error.HTTPError(client_arg.quota_endpoint, 503, "Service Unavailable", {}, None)
+            with patch("urllib.request.urlopen", side_effect=[err_503, self._mock_http_ok()]) as mock_urlopen:
+                res_arg = client_arg.fetch_quota("valid-access-token")
+            self.assertEqual(res_arg.get("gemini", {}).get("quota"), 90)
+            self.assertEqual(mock_urlopen.call_count, 2)
+            self.assertEqual(
+                mock_urlopen.call_args_list[1][0][0].full_url,
+                "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+            )
+
+        # Case 2: AGY_FALLBACK_CLOUD_CODE_ENDPOINT env var with TimeoutError on primary
+        with patch.dict(
+            os.environ,
+            {**base_env, "AGY_FALLBACK_CLOUD_CODE_ENDPOINT": "https://custom-fallback.example.com"},
+            clear=True,
+        ):
+            client_env = QuotaClient(cache_dir=self.cache_dir)
+            with patch(
+                "urllib.request.urlopen",
+                side_effect=[TimeoutError("timed out"), self._mock_http_ok()],
+            ) as mock_urlopen:
+                res_env = client_env.fetch_quota("valid-access-token")
+            self.assertEqual(res_env.get("gemini", {}).get("quota"), 90)
+            self.assertEqual(mock_urlopen.call_count, 2)
+            self.assertEqual(
+                mock_urlopen.call_args_list[1][0][0].full_url,
+                "https://custom-fallback.example.com/v1internal:retrieveUserQuotaSummary",
+            )
+
+    def test_ua_affinity_err_001_primary_failure_fails_honestly_to_cache(self) -> None:
+        """[UA-AFFINITY-ERR-001] Primary timeout/503 under default affinity makes 1 call and falls back to disk cache."""
+        self._write_account_token("work-acc", access_token="ya29.work_tok")
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            client = QuotaClient(timeout=0.5, engine=self.engine)
+            client.save_cache(
+                {
+                    "timestamp": 1700000000.0,
+                    "accounts": {
+                        "work-acc": {
+                            "cached_at": 1700000000.0,
+                            "gemini": {"quota": 18, "reset_time": 1700200000},
+                        }
+                    },
+                },
+                merge=False,
+            )
+
+            for failure in (
+                TimeoutError("primary timeout"),
+                urllib.error.HTTPError(client.quota_endpoint, 503, "Service Unavailable", {}, None),
+            ):
+                with self.subTest(failure=type(failure).__name__):
+                    with patch("urllib.request.urlopen", side_effect=failure) as mock_urlopen:
+                        direct_res = client.fetch_quota("valid-access-token")
+                        self.assertEqual(direct_res, {})
+                        self.assertEqual(mock_urlopen.call_count, 1)
+                        self.assertEqual(mock_urlopen.call_args[0][0].full_url, DEFAULT_QUOTA_ENDPOINT)
+
+                    with patch("urllib.request.urlopen", side_effect=failure) as mock_urlopen:
+                        _, acc_res = fetch_account_quota(self.engine, "work-acc", client=client)
+                        self.assertEqual(acc_res.get("error_type"), "network")
+                        self.assertEqual(mock_urlopen.call_count, 1)
+
+                    data = {"active": "work-acc", "accounts": [{"name": "work-acc"}]}
+                    with patch("urllib.request.urlopen", side_effect=failure) as mock_urlopen:
+                        pipeline_res = run_quota_pipeline(self.engine, data, client=client)
+                        self.assertEqual(mock_urlopen.call_count, 1)
+
+                    work_entry = pipeline_res["accounts"][0]["quota"]["gemini"]
+                    self.assertEqual(work_entry["quota"], 18)
+                    self.assertTrue(work_entry["cached"])
+                    self.assertEqual(work_entry["cached_at"], 1700000000.0)
+
+    def test_ua_affinity_err_002_rejects_unsafe_or_empty_user_agent(self) -> None:
+        """[UA-AFFINITY-ERR-002] CR/LF header-injection, whitespace-only, empty, or non-string user_agent falls back safely."""
+        base_env = self._clean_env()
+        invalid_candidates: list[Any] = [
+            "antigravity/hub/2.24.0\r\nX-Injected: 1",
+            "antigravity/hub/2.24.0\nX-Injected: 1",
+            "antigravity/hub/2.24.0\rX-Injected: 1",
+            "   ",
+            "",
+            12345,
+        ]
+        # Invalid arg falls back to valid env var
+        with patch.dict(os.environ, {**base_env, "AGY_QUOTA_USER_AGENT": "antigravity/cli/1.5.18"}, clear=True):
+            for bad in invalid_candidates:
+                with self.subTest(bad=repr(bad), with_env=True):
+                    self.assertEqual(resolve_quota_user_agent(bad), "antigravity/cli/1.5.18")
+
+        # Invalid arg with unset env falls back to default
+        with patch.dict(os.environ, base_env, clear=True):
+            for bad in invalid_candidates:
+                with self.subTest(bad=repr(bad), with_env=False):
+                    self.assertEqual(resolve_quota_user_agent(bad), DEFAULT_QUOTA_USER_AGENT)
+
+        # Invalid env var falls back cleanly to default
+        for bad_env in ("bad\r\nX-Injected: 1", "bad\nline", "   ", ""):
+            with patch.dict(os.environ, {**base_env, "AGY_QUOTA_USER_AGENT": bad_env}, clear=True):
+                self.assertEqual(resolve_quota_user_agent(), DEFAULT_QUOTA_USER_AGENT)
+
+    def test_ua_affinity_err_003_opted_in_fallback_also_failing_degrades_to_cache(self) -> None:
+        """[UA-AFFINITY-ERR-003] Opted-in fallback failing alongside primary attempts 2 calls and degrades to cache."""
+        self._write_account_token("work-acc", access_token="ya29.work_tok")
+        base_env = self._clean_env()
+        with patch.dict(
+            os.environ,
+            {**base_env, "AGY_FALLBACK_CLOUD_CODE_ENDPOINT": "https://custom-fallback.example.com"},
+            clear=True,
+        ):
+            client = QuotaClient(timeout=0.5, engine=self.engine)
+            client.save_cache(
+                {
+                    "timestamp": 1700000000.0,
+                    "accounts": {
+                        "work-acc": {
+                            "cached_at": 1700000000.0,
+                            "gemini": {"quota": 27, "reset_time": 1700200000},
+                        }
+                    },
+                },
+                merge=False,
+            )
+
+            for secondary_err, expected_err_type in (
+                (TimeoutError("fallback timeout"), "network"),
+                (
+                    urllib.error.HTTPError(
+                        "https://custom-fallback.example.com/v1internal:retrieveUserQuotaSummary",
+                        502,
+                        "Bad Gateway",
+                        {},
+                        None,
+                    ),
+                    "http",
+                ),
+            ):
+                with self.subTest(secondary=expected_err_type):
+                    primary_503 = urllib.error.HTTPError(
+                        client.quota_endpoint, 503, "Service Unavailable", {}, None
+                    )
+                    with patch("urllib.request.urlopen", side_effect=[primary_503, secondary_err]) as mock_urlopen:
+                        res = client.fetch_quota("valid-access-token")
+                    self.assertEqual(res, {})
+                    self.assertEqual(mock_urlopen.call_count, 2)
+                    self.assertEqual(client.last_error_type, expected_err_type)
+
+                    primary_503_pipe = urllib.error.HTTPError(
+                        client.quota_endpoint, 503, "Service Unavailable", {}, None
+                    )
+                    data = {"active": "work-acc", "accounts": [{"name": "work-acc"}]}
+                    with patch("urllib.request.urlopen", side_effect=[primary_503_pipe, secondary_err]) as mock_urlopen:
+                        pipeline_res = run_quota_pipeline(self.engine, data, client=client)
+                    self.assertEqual(mock_urlopen.call_count, 2)
+                    self.assertEqual(pipeline_res["accounts"][0]["quota"]["gemini"]["quota"], 27)
+                    self.assertTrue(pipeline_res["accounts"][0]["quota"]["gemini"]["cached"])
+
+            on_disk = json.loads(client.cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["accounts"]["work-acc"]["gemini"]["quota"], 27)
+            self.assertNotIn("cached_at", on_disk["accounts"]["work-acc"]["gemini"])
+
+    def test_ua_affinity_edge_001_identical_url_dedup_and_empty_string_suppression(self) -> None:
+        """[UA-AFFINITY-EDGE-001] Identical URLs deduplicate to None and explicit '' suppresses env fallback."""
+        base_env = self._clean_env()
+        with patch.dict(
+            os.environ,
+            {**base_env, "AGY_FALLBACK_CLOUD_CODE_ENDPOINT": "https://cloudcode-pa.googleapis.com"},
+            clear=True,
+        ):
+            qc_same = QuotaClient(
+                cache_dir=self.cache_dir,
+                quota_endpoint="https://cloudcode-pa.googleapis.com",
+                fallback_quota_endpoint="https://cloudcode-pa.googleapis.com/",
+            )
+            self.assertIsNone(qc_same.fallback_quota_endpoint)
+
+            qc_suppressed = QuotaClient(cache_dir=self.cache_dir, fallback_quota_endpoint="")
+            self.assertIsNone(qc_suppressed.fallback_quota_endpoint)
+
+            qc_ws_suppressed = QuotaClient(cache_dir=self.cache_dir, fallback_quota_endpoint="   ")
+            self.assertIsNone(qc_ws_suppressed.fallback_quota_endpoint)
+
+    def test_ua_affinity_edge_002_no_fallback_on_401_or_403(self) -> None:
+        """[UA-AFFINITY-EDGE-002] Explicit opt-in fallback does NOT retry on HTTP 401 (no refresh) or 403."""
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            client = QuotaClient(
+                cache_dir=self.cache_dir,
+                fallback_quota_endpoint="https://cloudcode-pa.googleapis.com",
+            )
+            for status_code, reason in ((403, "Forbidden"), (401, "Unauthorized")):
+                with self.subTest(status_code=status_code):
+                    err = urllib.error.HTTPError(client.quota_endpoint, status_code, reason, {}, None)
+                    with patch("urllib.request.urlopen", side_effect=err) as mock_urlopen:
+                        res = client.fetch_quota("revoked-token")
+                    self.assertEqual(res, {})
+                    self.assertEqual(mock_urlopen.call_count, 1)
+                    self.assertEqual(client.last_error_type, "auth")
+
+    def test_cached_tel_001_pipeline_propagates_cached_at_without_mutating_disk_schema(self) -> None:
+        """[CACHED-TEL-001] run_quota_pipeline() propagates cached_at onto fallback model dict without mutating disk schema."""
+        self._write_account_token("standby-acc", access_token="ya29.standby")
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            client = QuotaClient(timeout=0.5, engine=self.engine)
+            on_disk_payload = {
+                "timestamp": 1700000000.0,
+                "accounts": {
+                    "standby-acc": {
+                        "cached_at": 1700000000.0,
+                        "gemini": {
+                            "quota": 18,
+                            "reset_time": 1700200000,
+                            "buckets": {
+                                "5h": {"quota": 100, "reset_time": 1700010000},
+                                "weekly": {"quota": 18, "reset_time": 1700200000},
+                            },
+                        },
+                    }
+                },
+            }
+            client.save_cache(on_disk_payload, merge=False)
+
+            data = {"active": "standby-acc", "accounts": [{"name": "standby-acc"}]}
+            with patch("urllib.request.urlopen", side_effect=TimeoutError("network down")):
+                res = run_quota_pipeline(self.engine, data, client=client)
+
+            gemini = res["accounts"][0]["quota"]["gemini"]
+            self.assertTrue(gemini["cached"])
+            self.assertEqual(gemini["cached_at"], 1700000000.0)
+            self.assertEqual(gemini["buckets"]["5h"]["quota"], 100)
+            self.assertEqual(gemini["buckets"]["weekly"]["quota"], 18)
+
+            disk_after = json.loads(client.cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(disk_after["accounts"]["standby-acc"]["cached_at"], 1700000000.0)
+            self.assertNotIn("cached_at", disk_after["accounts"]["standby-acc"]["gemini"])
+
+            # Legacy flat cache fallback path also propagates valid cached_at
+            legacy_payload = {
+                "timestamp": 1700000000.0,
+                "accounts": {
+                    "standby-acc": {
+                        "cached_at": 1700000500.0,
+                        "quota": 35,
+                        "reset_time": 1700200000,
+                    }
+                },
+            }
+            client.cache_file.write_text(json.dumps(legacy_payload), encoding="utf-8")
+            with patch("urllib.request.urlopen", side_effect=TimeoutError("network down")):
+                legacy_res = run_quota_pipeline(self.engine, data, client=client)
+            legacy_gemini = legacy_res["accounts"][0]["quota"]["gemini"]
+            self.assertTrue(legacy_gemini["cached"])
+            self.assertEqual(legacy_gemini["quota"], 35)
+            self.assertEqual(legacy_gemini["cached_at"], 1700000500.0)
+
+            # Invalid cached_at values (None, bool, non-numeric, <= 0, NaN, Inf) are rejected
+            for bad_cached_at in (None, True, False, "not-a-number", 0, -100, float("nan"), float("inf")):
+                with self.subTest(bad_cached_at=repr(bad_cached_at)):
+                    class _StaticCacheClient(QuotaClient):
+                        def load_cache(self) -> dict[str, Any]:
+                            return {
+                                "timestamp": 1700000000.0,
+                                "accounts": {
+                                    "standby-acc": {
+                                        "cached_at": bad_cached_at,
+                                        "gemini": {"quota": 18, "reset_time": 1700200000},
+                                    }
+                                },
+                            }
+
+                    bad_client = _StaticCacheClient(timeout=0.5, engine=self.engine)
+                    with patch("urllib.request.urlopen", side_effect=TimeoutError("network down")):
+                        bad_res = run_quota_pipeline(self.engine, data, client=bad_client)
+                    self.assertNotIn("cached_at", bad_res["accounts"][0]["quota"]["gemini"])
+
+    def test_cached_tel_edge_002_mixed_live_and_cached_preserves_historical_cached_at_and_caller_input(self) -> None:
+        """[CACHED-TEL-EDGE-002] Mixed live-and-cached preserves independent cached_at and leaves caller data unmutated."""
+        self._write_account_token("acc1", access_token="ya29.acc1_tok")
+        self._write_account_token("acc2", access_token="ya29.acc2_tok")
+
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            client = QuotaClient(timeout=0.5, engine=self.engine)
+            client.save_cache(
+                {
+                    "timestamp": 1700000000.0,
+                    "accounts": {
+                        "acc2": {
+                            "cached_at": 1700000000.0,
+                            "gemini": {"quota": 40, "reset_time": 1700200000},
+                        }
+                    },
+                },
+                merge=False,
+            )
+
+            original_acc1 = {"name": "acc1", "extra": "keep1"}
+            original_acc2 = {"name": "acc2", "extra": "keep2"}
+            caller_data: dict[str, Any] = {
+                "active": "acc1",
+                "accounts": [original_acc1, original_acc2],
+            }
+
+            def _selective_urlopen(req: urllib.request.Request, timeout: float = 2.0) -> MagicMock:
+                auth_header = req.get_header("Authorization") or ""
+                if "ya29.acc1_tok" in auth_header:
+                    return self._mock_http_ok()
+                raise TimeoutError("acc2 timed out")
+
+            with patch("urllib.request.urlopen", side_effect=_selective_urlopen):
+                res = run_quota_pipeline(self.engine, caller_data, client=client)
+
+            by_name = {acc["name"]: acc for acc in res["accounts"]}
+            self.assertFalse(by_name["acc1"]["quota"]["gemini"]["cached"])
+            self.assertEqual(by_name["acc1"]["quota"]["gemini"]["quota"], 90)
+
+            self.assertTrue(by_name["acc2"]["quota"]["gemini"]["cached"])
+            self.assertEqual(by_name["acc2"]["quota"]["gemini"]["quota"], 40)
+            self.assertEqual(by_name["acc2"]["quota"]["gemini"]["cached_at"], 1700000000.0)
+
+            # Caller's original input dicts remain unmutated
+            self.assertEqual(original_acc1, {"name": "acc1", "extra": "keep1"})
+            self.assertEqual(original_acc2, {"name": "acc2", "extra": "keep2"})
 
 
 if __name__ == "__main__":

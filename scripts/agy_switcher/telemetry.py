@@ -66,6 +66,7 @@ DEFAULT_FALLBACK_CLOUDCODE_ENDPOINT = "https://cloudcode-pa.googleapis.com"
 QUOTA_SUMMARY_PATH = "/v1internal:retrieveUserQuotaSummary"
 DEFAULT_QUOTA_ENDPOINT = f"{DEFAULT_CLOUDCODE_ENDPOINT}{QUOTA_SUMMARY_PATH}"
 DEFAULT_FALLBACK_QUOTA_ENDPOINT = f"{DEFAULT_FALLBACK_CLOUDCODE_ENDPOINT}{QUOTA_SUMMARY_PATH}"
+DEFAULT_QUOTA_USER_AGENT = "antigravity/hub/2.24.0"
 
 # Error classification patterns and phrases
 AUTH_ERROR_CODE_PATTERN = re.compile(r"\b(401|403)\b")
@@ -345,6 +346,71 @@ def _is_stale_exhausted_cache(
     return is_expired or is_reset_elapsed
 
 
+def _sanitize_user_agent_candidate(candidate: object) -> str | None:
+    """Validates a User-Agent candidate, rejecting non-strings, empty values, and CR/LF injection."""
+    if not isinstance(candidate, str):
+        return None
+    if "\r" in candidate or "\n" in candidate:
+        return None
+    cleaned = candidate.strip()
+    return cleaned if cleaned else None
+
+
+def resolve_quota_user_agent(custom_user_agent: str | None = None) -> str:
+    """Resolves the outbound CloudCode User-Agent strictly in-process with zero subprocess or disk I/O.
+
+    Priority:
+    1. Trimmed non-empty custom_user_agent argument.
+    2. Trimmed non-empty AGY_QUOTA_USER_AGENT environment variable.
+    3. DEFAULT_QUOTA_USER_AGENT ("antigravity/hub/2.24.0").
+    """
+    explicit = _sanitize_user_agent_candidate(custom_user_agent)
+    if explicit is not None:
+        return explicit
+    from_env = _sanitize_user_agent_candidate(os.environ.get("AGY_QUOTA_USER_AGENT"))
+    if from_env is not None:
+        return from_env
+    return DEFAULT_QUOTA_USER_AGENT
+
+
+def _normalize_quota_endpoint_url(candidate: str) -> str:
+    """Normalizes a CloudCode base or full URL to the quota summary endpoint path."""
+    cleaned = candidate.strip().rstrip("/")
+    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        cleaned = f"https://{cleaned}"
+    if cleaned.endswith(QUOTA_SUMMARY_PATH):
+        return cleaned
+    return f"{cleaned}{QUOTA_SUMMARY_PATH}"
+
+
+def resolve_fallback_quota_endpoint(custom_fallback: str | None = None) -> str | None:
+    """Resolves the opt-in fallback CloudCode quota endpoint enforcing same-environment affinity.
+
+    Returns None by default when AGY_FALLBACK_CLOUD_CODE_ENDPOINT is unset.
+    Explicit empty or whitespace-only custom_fallback suppresses environment fallback.
+    """
+    candidate: str | None = None
+    if custom_fallback is not None:
+        if not isinstance(custom_fallback, str):
+            return None
+        stripped = custom_fallback.strip()
+        if not stripped:
+            return None
+        candidate = stripped
+    else:
+        env_raw = os.environ.get("AGY_FALLBACK_CLOUD_CODE_ENDPOINT", "")
+        if not isinstance(env_raw, str):
+            return None
+        stripped = env_raw.strip()
+        if not stripped:
+            return None
+        candidate = stripped
+
+    if not candidate.rstrip("/"):
+        return None
+    return _normalize_quota_endpoint_url(candidate)
+
+
 def resolve_quota_endpoint(
     custom_endpoint: str | None = None,
     supervisor: Any | None = None,
@@ -385,12 +451,7 @@ def resolve_quota_endpoint(
     if not candidate:
         return DEFAULT_QUOTA_ENDPOINT
 
-    cleaned = candidate.strip().rstrip("/")
-    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
-        cleaned = f"https://{cleaned}"
-    if cleaned.endswith(QUOTA_SUMMARY_PATH):
-        return cleaned
-    return f"{cleaned}{QUOTA_SUMMARY_PATH}"
+    return _normalize_quota_endpoint_url(candidate)
 
 
 def _is_claude_key(key: object) -> bool:
@@ -717,7 +778,8 @@ class QuotaClient:
         cache_dir: Path | None = None,
         engine: Any | None = None,
         quota_endpoint: str | None = None,
-        fallback_quota_endpoint: str | None = DEFAULT_FALLBACK_QUOTA_ENDPOINT,
+        fallback_quota_endpoint: str | None = None,
+        user_agent: str | None = None,
     ) -> None:
         target_engine = engine if engine is not None else (
             engine_or_client_id if hasattr(engine_or_client_id, "cache_dir") else None
@@ -733,14 +795,11 @@ class QuotaClient:
         self.client_secret = client_secret
         self.timeout = timeout
         self.token_endpoint = "https://oauth2.googleapis.com/token"
+        self.user_agent = resolve_quota_user_agent(user_agent)
 
         supervisor = getattr(target_engine, "supervisor", None)
         self.quota_endpoint = resolve_quota_endpoint(quota_endpoint, supervisor=supervisor)
-        resolved_fallback = (
-            resolve_quota_endpoint(fallback_quota_endpoint)
-            if fallback_quota_endpoint
-            else None
-        )
+        resolved_fallback = resolve_fallback_quota_endpoint(fallback_quota_endpoint)
         self.fallback_quota_endpoint = (
             resolved_fallback if resolved_fallback != self.quota_endpoint else None
         )
@@ -985,7 +1044,7 @@ class QuotaClient:
             headers={
                 "Authorization": f"Bearer {access_token}",
                 "Content-Type": "application/json",
-                "User-Agent": "Antigravity/2.5.5",
+                "User-Agent": self.user_agent,
             },
             method="POST",
         )
@@ -1737,6 +1796,32 @@ def sort_accounts_by_quota(
     return sorted(accounts, key=_sort_key)
 
 
+def _build_cached_gemini_fallback(cached_acc: dict[str, Any]) -> dict[str, Any] | None:
+    """Builds an in-memory cached Gemini fallback dict and propagates valid positive finite cached_at."""
+    raw_gemini = cached_acc.get("gemini")
+    if (
+        isinstance(raw_gemini, dict)
+        and not raw_gemini.get("error")
+        and "quota" in raw_gemini
+    ):
+        gemini_copy = dict(raw_gemini)
+        gemini_copy["cached"] = True
+    elif "quota" in cached_acc and not cached_acc.get("error"):
+        gemini_copy = {
+            "quota": cached_acc.get("quota", 0),
+            "reset_time": cached_acc.get("reset_time", 0),
+            "cached": True,
+            "buckets": {},
+        }
+    else:
+        return None
+
+    cached_at = _coerce_positive_finite_float(cached_acc.get("cached_at"))
+    if cached_at is not None:
+        gemini_copy["cached_at"] = cached_at
+    return gemini_copy
+
+
 def run_quota_pipeline(
     engine: Any,
     data: dict[str, Any] | None,
@@ -1799,15 +1884,6 @@ def run_quota_pipeline(
             if isinstance(cached_acc_val, dict)
             else {}
         )
-        has_valid_gemini_cache = (
-            isinstance(cached_acc.get("gemini"), dict)
-            and not cached_acc["gemini"].get("error")
-            and "quota" in cached_acc["gemini"]
-        )
-        has_legacy_cache = (
-            "quota" in cached_acc
-            and not cached_acc.get("error")
-        )
 
         has_live_models = (
             isinstance(live_q, dict)
@@ -1827,38 +1903,16 @@ def run_quota_pipeline(
 
             # Preserve cached models if missing from partial live response
             if "gemini" not in new_quota:
-                if has_valid_gemini_cache:
-                    g_copy = dict(cached_acc["gemini"])
-                    g_copy["cached"] = True
-                    new_quota["gemini"] = g_copy
-                elif has_legacy_cache:
-                    new_quota["gemini"] = {
-                        "quota": cached_acc.get("quota", 0),
-                        "reset_time": cached_acc.get("reset_time", 0),
-                        "cached": True,
-                        "buckets": {},
-                    }
+                cached_gemini = _build_cached_gemini_fallback(cached_acc)
+                if cached_gemini is not None:
+                    new_quota["gemini"] = cached_gemini
 
             acc["quota"] = new_quota
         else:
             # Live fetch failed or error returned: check cache
-            fallback_quota: dict[str, Any] = {}
-            if has_valid_gemini_cache:
-                gemini_copy = dict(cached_acc["gemini"])
-                gemini_copy["cached"] = True
-                fallback_quota["gemini"] = gemini_copy
-
-            if not fallback_quota and has_legacy_cache:
-                gemini_copy = {
-                    "quota": cached_acc.get("quota", 0),
-                    "reset_time": cached_acc.get("reset_time", 0),
-                    "cached": True,
-                    "buckets": {},
-                }
-                fallback_quota["gemini"] = gemini_copy
-
-            if fallback_quota:
-                acc["quota"] = fallback_quota
+            cached_gemini = _build_cached_gemini_fallback(cached_acc)
+            if cached_gemini is not None:
+                acc["quota"] = {"gemini": cached_gemini}
             else:
                 # No cache available: mark as Unreachable with symmetric model entries
                 acc["quota"] = {
