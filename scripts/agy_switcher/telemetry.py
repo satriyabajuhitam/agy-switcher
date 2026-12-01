@@ -239,8 +239,11 @@ def _is_auth_error(error_val: Any, client: Any = None) -> bool:
 
     if client is not None:
         c_type = getattr(client, "last_error_type", None)
-        if isinstance(c_type, str) and c_type == "auth":
+        clean_c_type = c_type.strip().lower() if isinstance(c_type, str) else ""
+        if clean_c_type == "auth":
             return True
+        if clean_c_type in ("schema", "parse", "validation"):
+            return False
         c_err = getattr(client, "last_error", None)
         if isinstance(c_err, str) and _has_auth_indicator(c_err):
             return True
@@ -260,11 +263,12 @@ def _is_network_error(error_val: Any, client: Any = None) -> bool:
     ):
         return True
     if isinstance(error_val, dict):
-        if error_val.get("error_type") == "network":
+        raw_type = error_val.get("error_type")
+        if raw_type == "network":
             return True
-        if error_val.get("error_type") == "auth":
+        if isinstance(raw_type, str) and raw_type.strip() in ("auth", "schema", "parse", "validation"):
             return False
-        if error_val.get("error_type") == "http":
+        if raw_type == "http":
             code = error_val.get("code") or error_val.get("status_code")
             if isinstance(code, str) and code.isdigit():
                 code = int(code)
@@ -292,6 +296,8 @@ def _is_network_error(error_val: Any, client: Any = None) -> bool:
 
     if client is not None:
         c_type = getattr(client, "last_error_type", None)
+        if isinstance(c_type, str) and c_type.strip() in ("auth", "schema", "parse", "validation"):
+            return False
         if isinstance(c_type, str) and c_type == "network":
             return True
         if isinstance(c_type, str) and c_type == "http":
@@ -1080,7 +1086,17 @@ class QuotaClient:
         for idx, endpoint in enumerate(endpoints):
             has_fallback = (len(endpoints) > 1 and idx == 0)
             try:
-                return self._execute_quota_request(endpoint, access_token)
+                parsed = self._execute_quota_request(endpoint, access_token)
+                if not parsed:
+                    drift_msg = (
+                        'Quota Gating Drift: CloudCode HTTP 200 response missing "Gemini Models" '
+                        "(possible User-Agent or upstream API gating; override via AGY_QUOTA_USER_AGENT)"
+                    )
+                    self.last_error = drift_msg
+                    self.last_error_type = "schema"
+                    print(f"[QuotaClient] Warning: {drift_msg}", file=sys.stderr)
+                    return {}
+                return parsed
             except urllib.error.HTTPError as e:
                 try:
                     e.close()
@@ -1443,10 +1459,11 @@ def _classify_probe_failure(client: Any, exc: Exception | None = None) -> tuple[
     raw_err = getattr(client, "last_error", None)
     err_msg = raw_err if isinstance(raw_err, str) and raw_err else "Fetch failed"
     raw_type = getattr(client, "last_error_type", None)
-    if raw_type == "http":
+    clean_type = raw_type.strip().lower() if isinstance(raw_type, str) else ""
+    if clean_type == "http":
         err_type = _classify_http_error_message(err_msg)
-    elif isinstance(raw_type, str) and raw_type:
-        err_type = raw_type
+    elif clean_type:
+        err_type = clean_type
     else:
         http_class = _classify_http_error_message(err_msg)
         if http_class in ("auth", "network"):
@@ -1540,6 +1557,37 @@ def _refresh_failure_verdict(acc_name: str, err_msg: str, err_type: str | None) 
     }
 
 
+def _build_fail_open_probe_verdict(
+    acc_name: str,
+    err_msg: str,
+    err_type: str,
+    *,
+    refreshed: bool,
+    stage_label: str,
+) -> AuthProbeResult:
+    """Emits a stderr warning and returns a fail-open AuthProbeResult for schema drift or transient failures."""
+    if err_type == "schema":
+        print(
+            f"[agy-switch] Warning: Pre-flight auth {stage_label} detected Quota Gating Drift for '{acc_name}' "
+            f"({err_msg}); failing open (override User-Agent via AGY_QUOTA_USER_AGENT if needed).",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"[agy-switch] Warning: Pre-flight auth {stage_label} encountered transient failure for '{acc_name}' "
+            f"({err_msg}); failing open.",
+            file=sys.stderr,
+        )
+    return {
+        "ok": True,
+        "account": acc_name,
+        "error": err_msg,
+        "error_type": err_type,
+        "refreshed": refreshed,
+        "fail_open": True,
+    }
+
+
 def probe_account_auth(
     engine: AuthProbeEngine,
     account_name: str,
@@ -1549,8 +1597,9 @@ def probe_account_auth(
 
     On HTTP 401/403, executes 1x best-effort QuotaClient.refresh_access_token() when a
     non-empty refresh_token is available, persists the refreshed access token, and re-probes.
-    Confirmed authentication failures return ok=False with error_type='auth'; transient
-    network/5xx failures emit a stderr warning and fail open (ok=True, fail_open=True).
+    Confirmed authentication failures return ok=False with error_type='auth'; Quota Gating
+    Drift ('schema') and transient network/5xx failures emit a stderr warning and fail open
+    (ok=True, fail_open=True).
     """
     acc_name = account_name.strip() if isinstance(account_name, str) else ""
     if not is_safe_account_alias(acc_name):
@@ -1588,18 +1637,13 @@ def probe_account_auth(
         }
 
     if err_type != "auth":
-        print(
-            f"[agy-switch] Warning: Pre-flight auth probe encountered transient failure for '{acc_name}' ({err_msg}); failing open.",
-            file=sys.stderr,
+        return _build_fail_open_probe_verdict(
+            acc_name,
+            err_msg,
+            err_type,
+            refreshed=False,
+            stage_label="probe",
         )
-        return {
-            "ok": True,
-            "account": acc_name,
-            "error": err_msg,
-            "error_type": err_type,
-            "refreshed": False,
-            "fail_open": True,
-        }
 
     if not refresh_token:
         return {
@@ -1663,18 +1707,13 @@ def probe_account_auth(
             "fail_open": False,
         }
 
-    print(
-        f"[agy-switch] Warning: Pre-flight auth re-probe encountered transient failure for '{acc_name}' ({retry_err_msg}); failing open.",
-        file=sys.stderr,
+    return _build_fail_open_probe_verdict(
+        acc_name,
+        retry_err_msg,
+        retry_err_type,
+        refreshed=True,
+        stage_label="re-probe",
     )
-    return {
-        "ok": True,
-        "account": acc_name,
-        "error": retry_err_msg,
-        "error_type": retry_err_type,
-        "refreshed": True,
-        "fail_open": True,
-    }
 
 
 def fetch_account_quota(

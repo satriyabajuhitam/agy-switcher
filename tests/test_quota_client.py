@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -32,6 +33,7 @@ from agy_switch import (
 )
 from agy_switcher.telemetry import (
     DEFAULT_QUOTA_USER_AGENT,
+    probe_account_auth,
     resolve_fallback_quota_endpoint,
     resolve_quota_user_agent,
     run_quota_pipeline,
@@ -2769,6 +2771,459 @@ class TestQuotaUaAffinityAndCachePropagation(unittest.TestCase):
             # Caller's original input dicts remain unmutated
             self.assertEqual(original_acc1, {"name": "acc1", "extra": "keep1"})
             self.assertEqual(original_acc2, {"name": "acc2", "extra": "keep2"})
+
+
+class TestQuotaGatingDriftAndAuthGateSchema(unittest.TestCase):
+    """Behavior tests for Quota Gating Drift detection and Pre-Flight Auth Gate schema fail-open."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.base_path = Path(self.temp_dir.name)
+        self.vault_dir = self.base_path / ".antigravity-vault"
+        self.gemini_dir = self.base_path / ".gemini"
+        self.legacy_root = self.base_path / ".agy-cli-manager"
+        self.proc_dir = self.base_path / "proc"
+        self.vault_dir.mkdir(parents=True, mode=0o700)
+        self.gemini_dir.mkdir(parents=True, mode=0o700)
+        self.legacy_root.mkdir(parents=True, mode=0o700)
+        self.proc_dir.mkdir(parents=True, mode=0o700)
+
+        from agy_switcher.vault import AgySwitchEngine
+
+        self.engine = AgySwitchEngine(
+            vault_dir=self.vault_dir,
+            gemini_dir=self.gemini_dir,
+            legacy_root=self.legacy_root,
+            proc_dir=self.proc_dir,
+        )
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def _clean_env(self) -> dict[str, str]:
+        return {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {
+                "AGY_QUOTA_USER_AGENT",
+                "AGY_FALLBACK_CLOUD_CODE_ENDPOINT",
+                "AGY_CLOUD_CODE_ENDPOINT",
+                "CLOUD_CODE_ENDPOINT",
+            }
+        }
+
+    def _write_account_token(
+        self,
+        alias: str,
+        *,
+        access_token: str = "ya29.valid_tok",
+        refresh_token: str = "1//valid_refresh_tok",
+        expiry: str = "2099-01-01T00:00:00Z",
+    ) -> Path:
+        acc_dir = self.engine.accounts_dir / alias
+        acc_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        token_path = acc_dir / "token.json"
+        payload = {
+            "token": {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "token_type": "Bearer",
+                "expiry": expiry,
+            },
+            "auth_method": "oauth",
+            "id_token_email": f"{alias}@example.com",
+        }
+        token_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return token_path
+
+    def _mock_http_json(self, payload: object) -> MagicMock:
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(payload).encode("utf-8")
+        resp.__enter__.return_value = resp
+        return resp
+
+    def test_drift_det_001_non_gemini_only_groups_classified_as_schema_with_stderr(self) -> None:
+        """[DRIFT-DET-001] HTTP 200 JSON omitting 'Gemini Models' sets error_type='schema' and stderr hint."""
+        non_gemini_payload = {
+            "groups": [
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [{"bucketId": "claude-5h", "remainingFraction": 1.0}],
+                }
+            ]
+        }
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        stderr_buf = io.StringIO()
+        with patch("urllib.request.urlopen", return_value=self._mock_http_json(non_gemini_payload)), \
+             patch("sys.stderr", stderr_buf):
+            res = client.fetch_quota("valid-access-token")
+
+        self.assertEqual(res, {})
+        self.assertEqual(client.last_error_type, "schema")
+        self.assertIsNotNone(client.last_error)
+        assert client.last_error is not None
+        self.assertIn("Gemini Models", client.last_error)
+        self.assertIn("User-Agent", client.last_error)
+        self.assertIn("AGY_QUOTA_USER_AGENT", client.last_error)
+        self.assertIn("AGY_QUOTA_USER_AGENT", stderr_buf.getvalue())
+        self.assertFalse(_is_auth_error({"error": client.last_error, "error_type": client.last_error_type}, client=client))
+        self.assertFalse(_is_network_error({"error": client.last_error, "error_type": client.last_error_type}, client=client))
+        self.assertFalse(_is_auth_error(client.last_error, client=client))
+        self.assertFalse(_is_network_error(client.last_error, client=client))
+
+    def test_drift_det_002_empty_groups_classified_as_schema_with_stderr(self) -> None:
+        """[DRIFT-DET-002] HTTP 200 JSON with 'groups': [] reports Quota Gating Drift and AGY_QUOTA_USER_AGENT."""
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        stderr_buf = io.StringIO()
+        with patch("urllib.request.urlopen", return_value=self._mock_http_json({"groups": []})), \
+             patch("sys.stderr", stderr_buf):
+            res = client.fetch_quota("valid-access-token")
+
+        self.assertEqual(res, {})
+        self.assertEqual(client.last_error_type, "schema")
+        self.assertIsNotNone(client.last_error)
+        assert client.last_error is not None
+        self.assertIn("Quota Gating Drift", client.last_error)
+        self.assertIn("AGY_QUOTA_USER_AGENT", client.last_error)
+        stderr_text = stderr_buf.getvalue()
+        self.assertIn("Quota Gating Drift", stderr_text)
+        self.assertIn("AGY_QUOTA_USER_AGENT", stderr_text)
+
+    def test_drift_det_003_public_telemetry_boundaries_surface_schema_without_quarantine_or_refresh(self) -> None:
+        """[DRIFT-DET-003] fetch_account_quota and probe_account_auth preserve schema without quarantine or refresh."""
+        self._write_account_token("work-acc", access_token="ya29.work", refresh_token="1//work_refresh")
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+
+        with patch("urllib.request.urlopen", return_value=self._mock_http_json({"groups": []})), \
+             patch.object(self.engine, "clear_auth_error", wraps=self.engine.clear_auth_error) as spy_clear, \
+             patch.object(self.engine, "record_auth_error", wraps=self.engine.record_auth_error) as spy_record:
+            acc_name, quota_payload = fetch_account_quota(self.engine, "work-acc", client=client)
+
+        self.assertEqual(acc_name, "work-acc")
+        self.assertEqual(quota_payload.get("error_type"), "schema")
+        self.assertIn("AGY_QUOTA_USER_AGENT", str(quota_payload.get("error")))
+        spy_clear.assert_not_called()
+        spy_record.assert_not_called()
+        self.assertEqual(self.engine.load_failover_state()["auth_errors"], {})
+
+        stderr_buf = io.StringIO()
+        with patch("urllib.request.urlopen", return_value=self._mock_http_json({"groups": []})) as mock_urlopen, \
+             patch.object(client, "refresh_access_token", wraps=client.refresh_access_token) as spy_refresh, \
+             patch("sys.stderr", stderr_buf):
+            verdict = probe_account_auth(self.engine, "work-acc", client=client)
+
+        self.assertEqual(mock_urlopen.call_count, 1)
+        spy_refresh.assert_not_called()
+        self.assertTrue(verdict["ok"])
+        self.assertTrue(verdict["fail_open"])
+        self.assertFalse(verdict["refreshed"])
+        self.assertEqual(verdict.get("error_type"), "schema")
+        self.assertIn("AGY_QUOTA_USER_AGENT", stderr_buf.getvalue())
+
+    def test_drift_det_err_001_non_dict_root_or_empty_gemini_buckets_classified_as_schema(self) -> None:
+        """[DRIFT-DET-ERR-001] Valid JSON non-dict roots ([], null, str, int) or empty Gemini buckets classify as 'schema'."""
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        cases: list[object] = [
+            [],
+            None,
+            "unexpected-string",
+            123,
+            {"groups": [{"displayName": "Gemini Models", "buckets": []}]},
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                self.assertEqual(client.parse_quota_response(payload), {})
+                stderr_buf = io.StringIO()
+                with patch("urllib.request.urlopen", return_value=self._mock_http_json(payload)), \
+                     patch("sys.stderr", stderr_buf):
+                    res = client.fetch_quota("valid-access-token")
+                self.assertEqual(res, {})
+                self.assertEqual(client.last_error_type, "schema")
+                self.assertIn("AGY_QUOTA_USER_AGENT", str(client.last_error))
+                self.assertIn("AGY_QUOTA_USER_AGENT", stderr_buf.getvalue())
+
+    def test_drift_det_err_002_malformed_non_json_retains_parse_error_type(self) -> None:
+        """[DRIFT-DET-ERR-002] Truncated non-JSON, empty, HTML, or invalid UTF-8 HTTP 200 body retains 'parse'."""
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        for bad_body in (b"{broken json", b"<html>502</html>", b"", b"\xff\xfe"):
+            with self.subTest(bad_body=bad_body):
+                resp = MagicMock()
+                resp.read.return_value = bad_body
+                resp.__enter__.return_value = resp
+                with patch("urllib.request.urlopen", return_value=resp):
+                    res = client.fetch_quota("valid-access-token")
+                self.assertEqual(res, {})
+                self.assertEqual(client.last_error_type, "parse")
+
+    def test_drift_det_edge_001_opt_in_fallback_not_retried_on_schema_drift(self) -> None:
+        """[DRIFT-DET-EDGE-001] Opt-in fallback_quota_endpoint is NOT retried on HTTP 200 schema drift."""
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            client = QuotaClient(
+                timeout=0.5,
+                engine=self.engine,
+                fallback_quota_endpoint="https://cloudcode-pa.googleapis.com",
+            )
+            self.assertIsNotNone(client.fallback_quota_endpoint)
+            stderr_buf = io.StringIO()
+            with patch("urllib.request.urlopen", return_value=self._mock_http_json({"groups": []})) as mock_urlopen, \
+                 patch("sys.stderr", stderr_buf):
+                res = client.fetch_quota("valid-access-token")
+
+            self.assertEqual(res, {})
+            self.assertEqual(mock_urlopen.call_count, 1)
+            called_url = mock_urlopen.call_args[0][0].full_url
+            self.assertEqual(called_url, client.quota_endpoint)
+            self.assertEqual(client.last_error_type, "schema")
+
+    def test_drift_det_edge_002_concurrent_threads_isolate_schema_auth_and_ok(self) -> None:
+        """[DRIFT-DET-EDGE-002] Concurrent fetch_all_accounts_quota isolates schema, auth, and ok via threading.local."""
+        self._write_account_token("acc-schema", access_token="ya29.tok_schema")
+        self._write_account_token("acc-auth", access_token="ya29.tok_auth")
+        self._write_account_token("acc-ok", access_token="ya29.tok_ok")
+
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        accounts = [{"name": "acc-schema"}, {"name": "acc-auth"}, {"name": "acc-ok"}]
+
+        ok_payload = {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {"bucketId": "five_hour", "remainingFraction": 0.85, "resetTime": "2026-12-01T12:00:00Z"},
+                    ],
+                }
+            ]
+        }
+
+        def _selective_urlopen(req: urllib.request.Request, timeout: float = 2.0) -> MagicMock:
+            auth = req.get_header("Authorization") or ""
+            if "tok_schema" in auth:
+                time.sleep(0.01)
+                return self._mock_http_json({"groups": []})
+            if "tok_auth" in auth:
+                time.sleep(0.01)
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"Forbidden"))
+            return self._mock_http_json(ok_payload)
+
+        with patch("urllib.request.urlopen", side_effect=_selective_urlopen):
+            results = fetch_all_accounts_quota(self.engine, accounts, client=client, max_workers=3)
+
+        self.assertEqual(results["acc-schema"]["error_type"], "schema")
+        self.assertEqual(results["acc-auth"]["error_type"], "auth")
+        self.assertEqual(results["acc-ok"]["gemini"]["quota"], 85)
+        self.assertIsNone(client.last_error_type)
+
+    def test_drift_det_edge_003_401_refresh_then_schema_drift_preserves_schema_and_token(self) -> None:
+        """[DRIFT-DET-EDGE-003] 401 -> refresh -> 200 schema drift preserves error_type='schema' and persists token."""
+        token_path = self._write_account_token(
+            "work-acc",
+            access_token="ya29.expired",
+            refresh_token="1//valid_refresh",
+        )
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        err_401 = urllib.error.HTTPError(
+            client.quota_endpoint, 401, "Unauthorized", {}, io.BytesIO(b"Unauthorized")
+        )
+        refresh_ok = self._mock_http_json({"access_token": "ya29.refreshed_tok", "expires_in": 3600})
+        drift_200 = self._mock_http_json({"groups": []})
+
+        with patch("urllib.request.urlopen", side_effect=[err_401, refresh_ok, drift_200]):
+            acc_name, payload = fetch_account_quota(self.engine, "work-acc", client=client)
+
+        self.assertEqual(acc_name, "work-acc")
+        self.assertEqual(payload.get("error_type"), "schema")
+        self.assertNotIn("Token refresh rejected", str(payload.get("error")))
+        persisted = json.loads(token_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["token"]["access_token"], "ya29.refreshed_tok")
+        self.assertEqual(self.engine.load_failover_state()["auth_errors"], {})
+
+    def test_auth_gate_schema_001_probe_fails_open_without_refresh(self) -> None:
+        """[AUTH-GATE-SCHEMA-001] probe_account_auth fails open on error_type='schema' without refresh via real fetch_quota."""
+        self._write_account_token("work-acc", access_token="ya29.work", refresh_token="1//work_refresh")
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        non_gemini_payload = {
+            "groups": [
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [{"bucketId": "claude-5h", "remainingFraction": 1.0}],
+                }
+            ]
+        }
+
+        stderr_buf = io.StringIO()
+        with patch("urllib.request.urlopen", return_value=self._mock_http_json(non_gemini_payload)) as mock_urlopen, \
+             patch.object(client, "refresh_access_token", wraps=client.refresh_access_token) as spy_refresh, \
+             patch("sys.stderr", stderr_buf):
+            verdict = probe_account_auth(self.engine, "work-acc", client=client)
+
+        self.assertEqual(mock_urlopen.call_count, 1)
+        spy_refresh.assert_not_called()
+        self.assertEqual(
+            verdict,
+            {
+                "ok": True,
+                "account": "work-acc",
+                "error": client.last_error,
+                "error_type": "schema",
+                "refreshed": False,
+                "fail_open": True,
+            },
+        )
+        self.assertIn("AGY_QUOTA_USER_AGENT", stderr_buf.getvalue())
+
+    def test_auth_gate_schema_002_switch_tokens_succeeds_without_quarantine_during_schema_drift(self) -> None:
+        """[AUTH-GATE-SCHEMA-002] switch_tokens(..., verify_auth=True) activates account without quarantine on schema drift."""
+        self._write_account_token("primary-acc", access_token="ya29.primary")
+        self._write_account_token("work-acc", access_token="ya29.work")
+        self.engine.set_active_name("primary-acc")
+
+        stderr_buf = io.StringIO()
+        with patch("urllib.request.urlopen", return_value=self._mock_http_json({"groups": []})), \
+             patch.object(self.engine, "restart_language_server", return_value=True), \
+             patch("sys.stderr", stderr_buf):
+            result = self.engine.switch_tokens("work-acc", restart_server=True, verify_auth=True)
+
+        self.assertEqual(result["active"], "work-acc")
+        self.assertEqual(self.engine.get_active_name(), "work-acc")
+        self.assertEqual(self.engine.load_failover_state()["auth_errors"], {})
+        self.assertIn("AGY_QUOTA_USER_AGENT", stderr_buf.getvalue())
+
+    def test_auth_gate_schema_err_001_post_refresh_reprobe_schema_fails_open(self) -> None:
+        """[AUTH-GATE-SCHEMA-ERR-001] 401 -> 1x refresh -> post-refresh schema drift fails open with refreshed=True."""
+        self._write_account_token("primary-acc", access_token="ya29.primary")
+        work_token_path = self._write_account_token(
+            "work-acc",
+            access_token="ya29.expired",
+            refresh_token="1//valid_refresh",
+        )
+        self.engine.set_active_name("primary-acc")
+
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        err_401 = urllib.error.HTTPError(
+            client.quota_endpoint, 401, "Unauthorized", {}, io.BytesIO(b"Unauthorized")
+        )
+        refresh_ok = self._mock_http_json({"access_token": "ya29.fresh_tok", "expires_in": 3600})
+        drift_200 = self._mock_http_json({"groups": []})
+
+        stderr_buf = io.StringIO()
+        with patch("urllib.request.urlopen", side_effect=[err_401, refresh_ok, drift_200]), \
+             patch("sys.stderr", stderr_buf):
+            verdict = probe_account_auth(self.engine, "work-acc", client=client)
+
+        self.assertTrue(verdict["ok"])
+        self.assertEqual(verdict["account"], "work-acc")
+        self.assertEqual(verdict.get("error_type"), "schema")
+        self.assertTrue(verdict["refreshed"])
+        self.assertTrue(verdict["fail_open"])
+        self.assertIn("AGY_QUOTA_USER_AGENT", stderr_buf.getvalue())
+        persisted = json.loads(work_token_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["token"]["access_token"], "ya29.fresh_tok")
+
+        # Also verify full switch_tokens(..., verify_auth=True) activates refreshed token without quarantine
+        work_token_path2 = self._write_account_token(
+            "work-acc-switch",
+            access_token="ya29.expired2",
+            refresh_token="1//valid_refresh2",
+        )
+        err_401_2 = urllib.error.HTTPError(
+            client.quota_endpoint, 401, "Unauthorized", {}, io.BytesIO(b"Unauthorized")
+        )
+        refresh_ok_2 = self._mock_http_json({"access_token": "ya29.fresh_tok2", "expires_in": 3600})
+        drift_200_2 = self._mock_http_json({"groups": []})
+
+        with patch("urllib.request.urlopen", side_effect=[err_401_2, refresh_ok_2, drift_200_2]), \
+             patch.object(self.engine, "restart_language_server", return_value=True):
+            res = self.engine.switch_tokens("work-acc-switch", restart_server=True, verify_auth=True)
+
+        self.assertEqual(res["active"], "work-acc-switch")
+        self.assertEqual(self.engine.load_failover_state()["auth_errors"], {})
+        live_desktop = json.loads(self.engine.desktop_token_file.read_text(encoding="utf-8"))
+        self.assertEqual(live_desktop["token"]["access_token"], "ya29.fresh_tok2")
+        self.assertEqual(
+            json.loads(work_token_path2.read_text(encoding="utf-8"))["token"]["access_token"],
+            "ya29.fresh_tok2",
+        )
+
+    def test_auth_gate_schema_edge_001_custom_ua_still_fails_closed_on_403(self) -> None:
+        """[AUTH-GATE-SCHEMA-EDGE-001] Confirmed HTTP 401/403 stays fail-closed even with custom AGY_QUOTA_USER_AGENT."""
+        from agy_switcher.exceptions import AccountAuthError
+
+        self._write_account_token("primary-acc", access_token="ya29.primary")
+        self._write_account_token("revoked-acc", access_token="ya29.revoked", refresh_token="1//revoked_ref")
+        self.engine.set_active_name("primary-acc")
+
+        env_with_ua = self._clean_env()
+        env_with_ua["AGY_QUOTA_USER_AGENT"] = "antigravity/hub/2.99.0"
+
+        with patch.dict(os.environ, env_with_ua, clear=True):
+            err_403 = urllib.error.HTTPError(
+                "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+                403,
+                "Forbidden",
+                {},
+                io.BytesIO(b"Forbidden"),
+            )
+            with patch("urllib.request.urlopen", side_effect=err_403):
+                verdict = probe_account_auth(self.engine, "revoked-acc")
+
+            self.assertFalse(verdict["ok"])
+            self.assertEqual(verdict.get("error_type"), "auth")
+            self.assertFalse(verdict["fail_open"])
+
+            err_403_switch = urllib.error.HTTPError(
+                "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+                403,
+                "Forbidden",
+                {},
+                io.BytesIO(b"Forbidden"),
+            )
+            with patch("urllib.request.urlopen", side_effect=err_403_switch), \
+                 patch.object(self.engine, "restart_language_server") as mock_restart:
+                with self.assertRaises(AccountAuthError):
+                    self.engine.switch_tokens("revoked-acc", restart_server=True, verify_auth=True)
+                mock_restart.assert_not_called()
+
+            self.assertIn("revoked-acc", self.engine.load_failover_state()["auth_errors"])
+            self.assertEqual(self.engine.get_active_name(), "primary-acc")
+
+    def test_auth_gate_schema_edge_002_normalized_error_type_and_missing_last_error_type(self) -> None:
+        """[AUTH-GATE-SCHEMA-EDGE-002] Padded ' SCHEMA ' normalizes to 'schema', missing last_error_type fails open, and schema blocks c_err auth bleed."""
+        self._write_account_token("work-acc", access_token="ya29.work", refresh_token="1//work_refresh")
+
+        class _StubClient:
+            def __init__(self, err: str | None, err_type: str | None) -> None:
+                self.last_error = err
+                self.last_error_type = err_type
+                self.refresh_called = False
+
+            def fetch_quota(self, _access_token: str) -> dict[str, Any]:
+                return {}
+
+            def refresh_access_token(self, _refresh_token: str) -> dict[str, Any] | None:
+                self.refresh_called = True
+                return None
+
+        padded_client = _StubClient("Missing Gemini Models", " SCHEMA ")
+        stderr_buf = io.StringIO()
+        with patch("sys.stderr", stderr_buf):
+            verdict_schema = probe_account_auth(self.engine, "work-acc", client=padded_client)  # type: ignore[arg-type]
+        self.assertTrue(verdict_schema["ok"])
+        self.assertTrue(verdict_schema["fail_open"])
+        self.assertEqual(verdict_schema.get("error_type"), "schema")
+        self.assertFalse(padded_client.refresh_called)
+        self.assertIn("AGY_QUOTA_USER_AGENT", stderr_buf.getvalue())
+
+        # Schema error_type must prevent stale/ambiguous client.last_error text from triggering auth bleed
+        padded_client.last_error = "unrelated 401 token phrase"
+        self.assertFalse(_is_auth_error("unclassified string", client=padded_client))
+
+        missing_type_client = _StubClient("Temporary empty response", None)
+        with patch("sys.stderr", io.StringIO()):
+            verdict_missing = probe_account_auth(self.engine, "work-acc", client=missing_type_client)  # type: ignore[arg-type]
+        self.assertTrue(verdict_missing["ok"])
+        self.assertTrue(verdict_missing["fail_open"])
+        self.assertEqual(verdict_missing.get("error_type"), "network")
+        self.assertFalse(missing_type_client.refresh_called)
 
 
 if __name__ == "__main__":
