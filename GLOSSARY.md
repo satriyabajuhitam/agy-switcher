@@ -120,6 +120,19 @@ _Avoid_: Aggressive overwrite loop, passive doctor-only, blind file watcher
 The multi-session idle invariant requiring all open Antigravity Desktop sessions (tracked via live `presence/*.lock` descriptors) to be at a completed turn (`PLANNER_RESPONSE` with `status: "DONE"` and no pending `tool_calls`) and `language_server` to have zero active non-sidecar child processes (excluding persistent `sidecar_sdk` runtimes) before executing a server reload.
 _Avoid_: Single-tab idle, raw child-count check, naive lock-absence check
 
+**Quota Gating Drift**:
+An upstream telemetry mismatch where the CloudCode quota endpoint returns HTTP 200 OK with zero Gemini model groups (either omitting `"Gemini Models"` or returning an empty group list, typically due to `User-Agent` version gating), classified explicitly as a non-authentication schema error rather than credential corruption or a silent empty response.
+_Avoid_: Silent empty parse, generic fetch failure, false auth quarantine
+
+**Same-Environment Endpoint Affinity**:
+The telemetry isolation invariant prohibiting automatic cross-environment fallback from `daily-cloudcode-pa` to production `cloudcode-pa`, preventing synthetic 100% production quota responses from poisoning local cache and misleading rotation heuristics.
+_Avoid_: Blind prod fallback, cross-env failover, synthetic quota override
+
+**Transparent Cached Telemetry**:
+The offline and fallback presentation contract for cached quotas that preserves granular window buckets (`5h` and `weekly`) alongside relative cache age derived from `cached_at`, surfacing staleness directly while remaining backward-compatible when metadata is absent.
+_Avoid_: Opaque cached badge, stripped cache view, hidden staleness
+
+
 
 
 

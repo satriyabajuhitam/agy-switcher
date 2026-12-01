@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Protocol, cast
+from typing import Any, Callable, Literal, Mapping, Protocol, cast
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -66,6 +66,17 @@ DEFAULT_FALLBACK_CLOUDCODE_ENDPOINT = "https://cloudcode-pa.googleapis.com"
 QUOTA_SUMMARY_PATH = "/v1internal:retrieveUserQuotaSummary"
 DEFAULT_QUOTA_ENDPOINT = f"{DEFAULT_CLOUDCODE_ENDPOINT}{QUOTA_SUMMARY_PATH}"
 DEFAULT_FALLBACK_QUOTA_ENDPOINT = f"{DEFAULT_FALLBACK_CLOUDCODE_ENDPOINT}{QUOTA_SUMMARY_PATH}"
+DEFAULT_QUOTA_USER_AGENT = "antigravity/hub/2.24.0"
+
+ErrorCategory = Literal["auth", "network", "http", "schema", "parse", "validation", "general"]
+HttpErrorCategory = Literal["auth", "network", "http"]
+
+_HOST_PORT_AUTHORITY_PATTERN = re.compile(r"^(?:\[[0-9a-fA-F:]+\]|[^/:?#\s@]+):[0-9]+$")
+
+
+def _normalize_error_type(raw_type: object) -> str:
+    """Normalizes an error_type value to a trimmed lowercase string."""
+    return raw_type.strip().lower() if isinstance(raw_type, str) else ""
 
 # Error classification patterns and phrases
 AUTH_ERROR_CODE_PATTERN = re.compile(r"\b(401|403)\b")
@@ -117,7 +128,7 @@ def _has_auth_indicator(text: Any) -> bool:
     return False
 
 
-def _classify_http_error_message(err_msg: str) -> str:
+def _classify_http_error_message(err_msg: str) -> HttpErrorCategory:
     """Classifies an HTTP error message into 'auth', 'network', or 'http' with 401/403 precedence."""
     status_match = HTTP_STATUS_CODE_PATTERN.search(err_msg)
     if status_match:
@@ -237,9 +248,11 @@ def _is_auth_error(error_val: Any, client: Any = None) -> bool:
         return True
 
     if client is not None:
-        c_type = getattr(client, "last_error_type", None)
-        if isinstance(c_type, str) and c_type == "auth":
+        clean_c_type = _normalize_error_type(getattr(client, "last_error_type", None))
+        if clean_c_type == "auth":
             return True
+        if clean_c_type in ("schema", "parse", "validation"):
+            return False
         c_err = getattr(client, "last_error", None)
         if isinstance(c_err, str) and _has_auth_indicator(c_err):
             return True
@@ -259,11 +272,13 @@ def _is_network_error(error_val: Any, client: Any = None) -> bool:
     ):
         return True
     if isinstance(error_val, dict):
-        if error_val.get("error_type") == "network":
+        raw_type = error_val.get("error_type")
+        clean_raw_type = _normalize_error_type(raw_type)
+        if clean_raw_type == "network":
             return True
-        if error_val.get("error_type") == "auth":
+        if clean_raw_type in ("auth", "schema", "parse", "validation"):
             return False
-        if error_val.get("error_type") == "http":
+        if clean_raw_type == "http":
             code = error_val.get("code") or error_val.get("status_code")
             if isinstance(code, str) and code.isdigit():
                 code = int(code)
@@ -290,10 +305,12 @@ def _is_network_error(error_val: Any, client: Any = None) -> bool:
             return True
 
     if client is not None:
-        c_type = getattr(client, "last_error_type", None)
-        if isinstance(c_type, str) and c_type == "network":
+        clean_c_type = _normalize_error_type(getattr(client, "last_error_type", None))
+        if clean_c_type in ("auth", "schema", "parse", "validation"):
+            return False
+        if clean_c_type == "network":
             return True
-        if isinstance(c_type, str) and c_type == "http":
+        if clean_c_type == "http":
             c_err = getattr(client, "last_error", None)
             if isinstance(c_err, str) and _classify_http_error_message(c_err) == "network":
                 return True
@@ -345,6 +362,96 @@ def _is_stale_exhausted_cache(
     return is_expired or is_reset_elapsed
 
 
+def _sanitize_user_agent_candidate(candidate: object) -> str | None:
+    """Validates a User-Agent candidate, rejecting non-strings, empty values, and CR/LF injection."""
+    if not isinstance(candidate, str):
+        return None
+    if "\r" in candidate or "\n" in candidate:
+        return None
+    cleaned = candidate.strip()
+    return cleaned if cleaned else None
+
+
+def resolve_quota_user_agent(custom_user_agent: str | None = None) -> str:
+    """Resolves the outbound CloudCode User-Agent strictly in-process with zero subprocess or disk I/O.
+
+    Priority:
+    1. Trimmed non-empty custom_user_agent argument.
+    2. Trimmed non-empty AGY_QUOTA_USER_AGENT environment variable.
+    3. DEFAULT_QUOTA_USER_AGENT ("antigravity/hub/2.24.0").
+    """
+    explicit = _sanitize_user_agent_candidate(custom_user_agent)
+    if explicit is not None:
+        return explicit
+    from_env = _sanitize_user_agent_candidate(os.environ.get("AGY_QUOTA_USER_AGENT"))
+    if from_env is not None:
+        return from_env
+    return DEFAULT_QUOTA_USER_AGENT
+
+
+def _validate_http_url(url: str) -> urllib.parse.SplitResult:
+    """Validates that a URL uses http/https with a non-empty netloc and hostname."""
+    if any(ord(ch) < 32 for ch in url):
+        raise ValueError("Invalid URL containing control characters.")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(
+            f"Invalid URL scheme '{parsed.scheme}'. Only http:// and https:// are permitted."
+        )
+    _ = parsed.port
+    return parsed
+
+
+def _normalize_quota_endpoint_url(candidate: str) -> str:
+    """Normalizes and validates a CloudCode base or full URL to the quota summary endpoint path."""
+    cleaned = candidate.strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("Invalid URL: endpoint cannot be empty.")
+    if any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Invalid URL containing control characters.")
+
+    if "://" in cleaned or cleaned.startswith("/"):
+        _validate_http_url(cleaned)
+    else:
+        authority = cleaned.split("/", 1)[0]
+        if ":" in authority and not _HOST_PORT_AUTHORITY_PATTERN.match(authority):
+            _validate_http_url(cleaned)
+        cleaned = f"https://{cleaned}"
+        _validate_http_url(cleaned)
+
+    if cleaned.endswith(QUOTA_SUMMARY_PATH):
+        return cleaned
+    return f"{cleaned}{QUOTA_SUMMARY_PATH}"
+
+
+def resolve_fallback_quota_endpoint(custom_fallback: str | None = None) -> str | None:
+    """Resolves the opt-in fallback CloudCode quota endpoint enforcing same-environment affinity.
+
+    Returns None by default when AGY_FALLBACK_CLOUD_CODE_ENDPOINT is unset.
+    Explicit empty or whitespace-only custom_fallback suppresses environment fallback.
+    """
+    candidate: str | None = None
+    if custom_fallback is not None:
+        if not isinstance(custom_fallback, str):
+            return None
+        stripped = custom_fallback.strip()
+        if not stripped:
+            return None
+        candidate = stripped
+    else:
+        env_raw = os.environ.get("AGY_FALLBACK_CLOUD_CODE_ENDPOINT", "")
+        if not isinstance(env_raw, str):
+            return None
+        stripped = env_raw.strip()
+        if not stripped:
+            return None
+        candidate = stripped
+
+    if not candidate.rstrip("/"):
+        return None
+    return _normalize_quota_endpoint_url(candidate)
+
+
 def resolve_quota_endpoint(
     custom_endpoint: str | None = None,
     supervisor: Any | None = None,
@@ -368,8 +475,8 @@ def resolve_quota_endpoint(
     elif supervisor is not None and hasattr(supervisor, "get_cloud_code_endpoint"):
         try:
             detected = supervisor.get_cloud_code_endpoint()
-            if detected:
-                candidate = detected
+            if isinstance(detected, str) and detected.strip():
+                candidate = detected.strip()
         except Exception:
             pass
     else:
@@ -377,20 +484,15 @@ def resolve_quota_endpoint(
             from agy_switcher.supervisor import ProcessSupervisor
             ps = ProcessSupervisor()
             detected = ps.get_cloud_code_endpoint()
-            if detected:
-                candidate = detected
+            if isinstance(detected, str) and detected.strip():
+                candidate = detected.strip()
         except Exception:
             pass
 
     if not candidate:
         return DEFAULT_QUOTA_ENDPOINT
 
-    cleaned = candidate.strip().rstrip("/")
-    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
-        cleaned = f"https://{cleaned}"
-    if cleaned.endswith(QUOTA_SUMMARY_PATH):
-        return cleaned
-    return f"{cleaned}{QUOTA_SUMMARY_PATH}"
+    return _normalize_quota_endpoint_url(candidate)
 
 
 def _is_claude_key(key: object) -> bool:
@@ -717,7 +819,8 @@ class QuotaClient:
         cache_dir: Path | None = None,
         engine: Any | None = None,
         quota_endpoint: str | None = None,
-        fallback_quota_endpoint: str | None = DEFAULT_FALLBACK_QUOTA_ENDPOINT,
+        fallback_quota_endpoint: str | None = None,
+        user_agent: str | None = None,
     ) -> None:
         target_engine = engine if engine is not None else (
             engine_or_client_id if hasattr(engine_or_client_id, "cache_dir") else None
@@ -733,14 +836,11 @@ class QuotaClient:
         self.client_secret = client_secret
         self.timeout = timeout
         self.token_endpoint = "https://oauth2.googleapis.com/token"
+        self.user_agent = resolve_quota_user_agent(user_agent)
 
         supervisor = getattr(target_engine, "supervisor", None)
         self.quota_endpoint = resolve_quota_endpoint(quota_endpoint, supervisor=supervisor)
-        resolved_fallback = (
-            resolve_quota_endpoint(fallback_quota_endpoint)
-            if fallback_quota_endpoint
-            else None
-        )
+        resolved_fallback = resolve_fallback_quota_endpoint(fallback_quota_endpoint)
         self.fallback_quota_endpoint = (
             resolved_fallback if resolved_fallback != self.quota_endpoint else None
         )
@@ -778,6 +878,7 @@ class QuotaClient:
             "grant_type": "refresh_token",
         }).encode("utf-8")
 
+        _validate_http_url(self.token_endpoint)
         req = urllib.request.Request(self.token_endpoint, data=data, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
@@ -979,13 +1080,14 @@ class QuotaClient:
 
     def _execute_quota_request(self, endpoint: str, access_token: str) -> dict[str, Any]:
         """Sends HTTP POST to a single CloudCode endpoint and parses response."""
+        _validate_http_url(endpoint)
         req = urllib.request.Request(
             endpoint,
             data=b'{"project": ""}',
             headers={
                 "Authorization": f"Bearer {access_token}",
                 "Content-Type": "application/json",
-                "User-Agent": "Antigravity/2.5.5",
+                "User-Agent": self.user_agent,
             },
             method="POST",
         )
@@ -1021,7 +1123,17 @@ class QuotaClient:
         for idx, endpoint in enumerate(endpoints):
             has_fallback = (len(endpoints) > 1 and idx == 0)
             try:
-                return self._execute_quota_request(endpoint, access_token)
+                parsed = self._execute_quota_request(endpoint, access_token)
+                if not parsed:
+                    drift_msg = (
+                        'Quota Gating Drift: CloudCode HTTP 200 response missing "Gemini Models" '
+                        "(possible User-Agent or upstream API gating; override via AGY_QUOTA_USER_AGENT)"
+                    )
+                    self.last_error = drift_msg
+                    self.last_error_type = "schema"
+                    print(f"[QuotaClient] Warning: {drift_msg}", file=sys.stderr)
+                    return {}
+                return parsed
             except urllib.error.HTTPError as e:
                 try:
                     e.close()
@@ -1383,11 +1495,11 @@ def _classify_probe_failure(client: Any, exc: Exception | None = None) -> tuple[
 
     raw_err = getattr(client, "last_error", None)
     err_msg = raw_err if isinstance(raw_err, str) and raw_err else "Fetch failed"
-    raw_type = getattr(client, "last_error_type", None)
-    if raw_type == "http":
+    clean_type = _normalize_error_type(getattr(client, "last_error_type", None))
+    if clean_type == "http":
         err_type = _classify_http_error_message(err_msg)
-    elif isinstance(raw_type, str) and raw_type:
-        err_type = raw_type
+    elif clean_type:
+        err_type = clean_type
     else:
         http_class = _classify_http_error_message(err_msg)
         if http_class in ("auth", "network"):
@@ -1481,6 +1593,37 @@ def _refresh_failure_verdict(acc_name: str, err_msg: str, err_type: str | None) 
     }
 
 
+def _build_fail_open_probe_verdict(
+    acc_name: str,
+    err_msg: str,
+    err_type: str,
+    *,
+    refreshed: bool,
+    stage_label: str,
+) -> AuthProbeResult:
+    """Emits a stderr warning and returns a fail-open AuthProbeResult for schema drift or transient failures."""
+    if err_type == "schema":
+        print(
+            f"[agy-switch] Warning: Pre-flight auth {stage_label} detected Quota Gating Drift for '{acc_name}' "
+            f"({err_msg}); failing open (override User-Agent via AGY_QUOTA_USER_AGENT if needed).",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"[agy-switch] Warning: Pre-flight auth {stage_label} encountered transient failure for '{acc_name}' "
+            f"({err_msg}); failing open.",
+            file=sys.stderr,
+        )
+    return {
+        "ok": True,
+        "account": acc_name,
+        "error": err_msg,
+        "error_type": err_type,
+        "refreshed": refreshed,
+        "fail_open": True,
+    }
+
+
 def probe_account_auth(
     engine: AuthProbeEngine,
     account_name: str,
@@ -1490,8 +1633,9 @@ def probe_account_auth(
 
     On HTTP 401/403, executes 1x best-effort QuotaClient.refresh_access_token() when a
     non-empty refresh_token is available, persists the refreshed access token, and re-probes.
-    Confirmed authentication failures return ok=False with error_type='auth'; transient
-    network/5xx failures emit a stderr warning and fail open (ok=True, fail_open=True).
+    Confirmed authentication failures return ok=False with error_type='auth'; Quota Gating
+    Drift ('schema') and transient network/5xx failures emit a stderr warning and fail open
+    (ok=True, fail_open=True).
     """
     acc_name = account_name.strip() if isinstance(account_name, str) else ""
     if not is_safe_account_alias(acc_name):
@@ -1529,18 +1673,13 @@ def probe_account_auth(
         }
 
     if err_type != "auth":
-        print(
-            f"[agy-switch] Warning: Pre-flight auth probe encountered transient failure for '{acc_name}' ({err_msg}); failing open.",
-            file=sys.stderr,
+        return _build_fail_open_probe_verdict(
+            acc_name,
+            err_msg,
+            err_type,
+            refreshed=False,
+            stage_label="probe",
         )
-        return {
-            "ok": True,
-            "account": acc_name,
-            "error": err_msg,
-            "error_type": err_type,
-            "refreshed": False,
-            "fail_open": True,
-        }
 
     if not refresh_token:
         return {
@@ -1604,18 +1743,13 @@ def probe_account_auth(
             "fail_open": False,
         }
 
-    print(
-        f"[agy-switch] Warning: Pre-flight auth re-probe encountered transient failure for '{acc_name}' ({retry_err_msg}); failing open.",
-        file=sys.stderr,
+    return _build_fail_open_probe_verdict(
+        acc_name,
+        retry_err_msg,
+        retry_err_type,
+        refreshed=True,
+        stage_label="re-probe",
     )
-    return {
-        "ok": True,
-        "account": acc_name,
-        "error": retry_err_msg,
-        "error_type": retry_err_type,
-        "refreshed": True,
-        "fail_open": True,
-    }
 
 
 def fetch_account_quota(
@@ -1737,6 +1871,32 @@ def sort_accounts_by_quota(
     return sorted(accounts, key=_sort_key)
 
 
+def _build_cached_gemini_fallback(cached_acc: Mapping[str, object]) -> dict[str, object] | None:
+    """Builds an in-memory cached Gemini fallback dict and propagates valid positive finite cached_at."""
+    raw_gemini = cached_acc.get("gemini")
+    if (
+        isinstance(raw_gemini, dict)
+        and not raw_gemini.get("error")
+        and "quota" in raw_gemini
+    ):
+        gemini_copy: dict[str, object] = dict(raw_gemini)
+        gemini_copy["cached"] = True
+    elif "quota" in cached_acc and not cached_acc.get("error"):
+        gemini_copy = {
+            "quota": cached_acc.get("quota", 0),
+            "reset_time": cached_acc.get("reset_time", 0),
+            "cached": True,
+            "buckets": {},
+        }
+    else:
+        return None
+
+    cached_at = _coerce_positive_finite_float(cached_acc.get("cached_at"))
+    if cached_at is not None:
+        gemini_copy["cached_at"] = cached_at
+    return gemini_copy
+
+
 def run_quota_pipeline(
     engine: Any,
     data: dict[str, Any] | None,
@@ -1799,15 +1959,6 @@ def run_quota_pipeline(
             if isinstance(cached_acc_val, dict)
             else {}
         )
-        has_valid_gemini_cache = (
-            isinstance(cached_acc.get("gemini"), dict)
-            and not cached_acc["gemini"].get("error")
-            and "quota" in cached_acc["gemini"]
-        )
-        has_legacy_cache = (
-            "quota" in cached_acc
-            and not cached_acc.get("error")
-        )
 
         has_live_models = (
             isinstance(live_q, dict)
@@ -1827,38 +1978,16 @@ def run_quota_pipeline(
 
             # Preserve cached models if missing from partial live response
             if "gemini" not in new_quota:
-                if has_valid_gemini_cache:
-                    g_copy = dict(cached_acc["gemini"])
-                    g_copy["cached"] = True
-                    new_quota["gemini"] = g_copy
-                elif has_legacy_cache:
-                    new_quota["gemini"] = {
-                        "quota": cached_acc.get("quota", 0),
-                        "reset_time": cached_acc.get("reset_time", 0),
-                        "cached": True,
-                        "buckets": {},
-                    }
+                cached_gemini = _build_cached_gemini_fallback(cached_acc)
+                if cached_gemini is not None:
+                    new_quota["gemini"] = cached_gemini
 
             acc["quota"] = new_quota
         else:
             # Live fetch failed or error returned: check cache
-            fallback_quota: dict[str, Any] = {}
-            if has_valid_gemini_cache:
-                gemini_copy = dict(cached_acc["gemini"])
-                gemini_copy["cached"] = True
-                fallback_quota["gemini"] = gemini_copy
-
-            if not fallback_quota and has_legacy_cache:
-                gemini_copy = {
-                    "quota": cached_acc.get("quota", 0),
-                    "reset_time": cached_acc.get("reset_time", 0),
-                    "cached": True,
-                    "buckets": {},
-                }
-                fallback_quota["gemini"] = gemini_copy
-
-            if fallback_quota:
-                acc["quota"] = fallback_quota
+            cached_gemini = _build_cached_gemini_fallback(cached_acc)
+            if cached_gemini is not None:
+                acc["quota"] = {"gemini": cached_gemini}
             else:
                 # No cache available: mark as Unreachable with symmetric model entries
                 acc["quota"] = {

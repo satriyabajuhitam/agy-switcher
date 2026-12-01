@@ -26,6 +26,7 @@ from agy_switcher.telemetry import (
     _is_auth_error,
     _is_network_error,
     _is_stale_exhausted_cache,
+    _normalize_error_type,
 )
 from agy_switcher.vault import AgySwitchEngine
 
@@ -118,13 +119,45 @@ def _normalize_probe_error_payload(payload: object, probe_error: object = None) 
         normalized = dict(payload)
         raw_type = normalized.get("error_type")
         if isinstance(raw_type, str):
-            normalized["error_type"] = raw_type.strip().lower()
+            normalized["error_type"] = _normalize_error_type(raw_type)
         if normalized.get("code") is None and normalized.get("status_code") is None:
             http_status = _extract_http_status(normalized)
             if http_status is not None:
                 normalized["code"] = http_status
         return normalized
     return probe_error
+
+
+_PROBE_ERROR_METADATA_KEYS = frozenset(
+    {"error", "error_type", "code", "status_code", "http_status", "httpStatus"}
+)
+
+
+def _is_schema_drift_probe(active_quota: object, client: object) -> bool:
+    """Returns True when a Tier 2 probe failed due to upstream Quota Gating Drift (error_type == 'schema')."""
+    if isinstance(active_quota, dict):
+        clean_type = _normalize_error_type(active_quota.get("error_type"))
+        if clean_type:
+            return clean_type == "schema"
+        http_status = _extract_http_status(active_quota)
+        if http_status is not None and http_status >= 400:
+            return False
+        has_data_keys = any(k not in _PROBE_ERROR_METADATA_KEYS for k in active_quota)
+        if has_data_keys and not _has_probe_error_payload(active_quota):
+            return False
+    return _normalize_error_type(getattr(client, "last_error_type", None)) == "schema"
+
+
+def _format_schema_drift_detail(active_quota: object, probe_error: object, client: object) -> str:
+    """Extracts a single-line diagnostic summary for a schema drift Tier 2 probe."""
+    raw_msg = ""
+    if isinstance(active_quota, dict) and active_quota.get("error"):
+        raw_msg = str(active_quota.get("error"))
+    elif getattr(client, "last_error", None):
+        raw_msg = str(getattr(client, "last_error"))
+    elif probe_error is not None:
+        raw_msg = str(probe_error)
+    return " ".join(raw_msg.split()) or "Quota Gating Drift (schema mismatch)"
 
 
 def _extract_failover_context(
@@ -350,6 +383,18 @@ def handle_pre_invocation_hook(engine: AgySwitchEngine) -> int:
                 except Exception as probe_exc:
                     probe_error = probe_exc
                     active_quota = {"error": str(probe_exc)}
+
+                if not isinstance(probe_error, Exception) and _is_schema_drift_probe(active_quota, client):
+                    drift_detail = _format_schema_drift_detail(active_quota, probe_error, client)
+                    print(
+                        f"[agy-switch hook] Active account '{active_name}' encountered schema/User-Agent drift "
+                        f"({drift_detail}); failing open and retaining active account "
+                        f"(override User-Agent via AGY_QUOTA_USER_AGENT if needed).",
+                        file=sys.stderr,
+                    )
+                    sys.stdout.write(json.dumps({}) + "\n")
+                    sys.stdout.flush()
+                    return 0
 
                 if probe_error is not None:
                     # Active Probe Error Classification

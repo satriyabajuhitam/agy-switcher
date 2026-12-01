@@ -50,6 +50,7 @@ _EXPORTS: dict[str, str] = {
     "ProcessSupervisor": "agy_switcher.supervisor",
     # Layer 1: Formatters
     "format_countdown": "agy_switcher.formatters",
+    "format_relative_age": "agy_switcher.formatters",
     "format_accounts_listicle": "agy_switcher.formatters",
     "format_accounts_table": "agy_switcher.formatters",
     "format_status_report": "agy_switcher.formatters",
@@ -60,7 +61,10 @@ _EXPORTS: dict[str, str] = {
     "QUOTA_SUMMARY_PATH": "agy_switcher.telemetry",
     "DEFAULT_QUOTA_ENDPOINT": "agy_switcher.telemetry",
     "DEFAULT_FALLBACK_QUOTA_ENDPOINT": "agy_switcher.telemetry",
+    "DEFAULT_QUOTA_USER_AGENT": "agy_switcher.telemetry",
     "resolve_quota_endpoint": "agy_switcher.telemetry",
+    "resolve_fallback_quota_endpoint": "agy_switcher.telemetry",
+    "resolve_quota_user_agent": "agy_switcher.telemetry",
     "QuotaClient": "agy_switcher.telemetry",
     "probe_account_auth": "agy_switcher.telemetry",
     "fetch_account_quota": "agy_switcher.telemetry",
