@@ -1510,6 +1510,54 @@ class TestQuotaClient(unittest.TestCase):
             resolve_quota_endpoint("daily-cloudcode-pa.googleapis.com"),
             "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
         )
+        self.assertEqual(
+            resolve_quota_endpoint("127.0.0.1:9000"),
+            "https://127.0.0.1:9000/v1internal:retrieveUserQuotaSummary",
+        )
+        self.assertEqual(
+            resolve_fallback_quota_endpoint("http://127.0.0.1:9000"),
+            "http://127.0.0.1:9000/v1internal:retrieveUserQuotaSummary",
+        )
+
+    def test_resolve_quota_endpoint_rejects_disallowed_schemes_and_empty_netloc(self):
+        """Verify SSRF URL validation rejects non-http/https schemes and empty netloc URLs."""
+        invalid_urls = [
+            "ftp://example.com",
+            "file:///etc/passwd",
+            "file:/etc/passwd",
+            "javascript:alert(1)",
+            "data:text/plain,payload",
+            "https://",
+            "http:///path",
+            "://example.com",
+            "//evil.com/path",
+            "/etc/passwd",
+            "https://:8080",
+            "https://user@",
+        ]
+        for bad_url in invalid_urls:
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ValueError):
+                    resolve_quota_endpoint(bad_url)
+                with self.assertRaises(ValueError):
+                    resolve_fallback_quota_endpoint(bad_url)
+                with self.assertRaises(ValueError):
+                    QuotaClient(cache_dir=self.cache_dir, quota_endpoint=bad_url)
+                with self.assertRaises(ValueError):
+                    QuotaClient(cache_dir=self.cache_dir, fallback_quota_endpoint=bad_url)
+
+    @patch("urllib.request.urlopen")
+    def test_execute_quota_request_blocks_disallowed_url_before_urlopen(self, mock_urlopen):
+        """Verify _execute_quota_request and fetch_quota validate scheme/netloc before urlopen."""
+        qc = QuotaClient(cache_dir=self.cache_dir)
+        for bad_url in ("ftp://example.com/q", "file:///etc/passwd", "https://", "http:///path"):
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ValueError):
+                    qc._execute_quota_request(bad_url, self.access_token)
+                qc.quota_endpoint = bad_url
+                with self.assertRaises(ValueError):
+                    qc.fetch_quota(self.access_token)
+        mock_urlopen.assert_not_called()
 
     @patch("urllib.request.urlopen")
     def test_fetch_quota_fallback_on_429_too_many_requests(self, mock_urlopen):

@@ -6,13 +6,12 @@ Pure Python 3.10+ standard library. Zero external dependencies.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 import math
 import re
 import time
-from typing import Any
+from typing import Any, Mapping
 
 from agy_switcher.models import DiagnosticReport
 

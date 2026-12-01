@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Protocol, cast
+from typing import Any, Callable, Literal, Mapping, Protocol, cast
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,6 +67,16 @@ QUOTA_SUMMARY_PATH = "/v1internal:retrieveUserQuotaSummary"
 DEFAULT_QUOTA_ENDPOINT = f"{DEFAULT_CLOUDCODE_ENDPOINT}{QUOTA_SUMMARY_PATH}"
 DEFAULT_FALLBACK_QUOTA_ENDPOINT = f"{DEFAULT_FALLBACK_CLOUDCODE_ENDPOINT}{QUOTA_SUMMARY_PATH}"
 DEFAULT_QUOTA_USER_AGENT = "antigravity/hub/2.24.0"
+
+ErrorCategory = Literal["auth", "network", "http", "schema", "parse", "validation", "general"]
+HttpErrorCategory = Literal["auth", "network", "http"]
+
+_HOST_PORT_AUTHORITY_PATTERN = re.compile(r"^(?:\[[0-9a-fA-F:]+\]|[^/:?#\s@]+):[0-9]+$")
+
+
+def _normalize_error_type(raw_type: object) -> str:
+    """Normalizes an error_type value to a trimmed lowercase string."""
+    return raw_type.strip().lower() if isinstance(raw_type, str) else ""
 
 # Error classification patterns and phrases
 AUTH_ERROR_CODE_PATTERN = re.compile(r"\b(401|403)\b")
@@ -118,7 +128,7 @@ def _has_auth_indicator(text: Any) -> bool:
     return False
 
 
-def _classify_http_error_message(err_msg: str) -> str:
+def _classify_http_error_message(err_msg: str) -> HttpErrorCategory:
     """Classifies an HTTP error message into 'auth', 'network', or 'http' with 401/403 precedence."""
     status_match = HTTP_STATUS_CODE_PATTERN.search(err_msg)
     if status_match:
@@ -238,8 +248,7 @@ def _is_auth_error(error_val: Any, client: Any = None) -> bool:
         return True
 
     if client is not None:
-        c_type = getattr(client, "last_error_type", None)
-        clean_c_type = c_type.strip().lower() if isinstance(c_type, str) else ""
+        clean_c_type = _normalize_error_type(getattr(client, "last_error_type", None))
         if clean_c_type == "auth":
             return True
         if clean_c_type in ("schema", "parse", "validation"):
@@ -264,11 +273,12 @@ def _is_network_error(error_val: Any, client: Any = None) -> bool:
         return True
     if isinstance(error_val, dict):
         raw_type = error_val.get("error_type")
-        if raw_type == "network":
+        clean_raw_type = _normalize_error_type(raw_type)
+        if clean_raw_type == "network":
             return True
-        if isinstance(raw_type, str) and raw_type.strip() in ("auth", "schema", "parse", "validation"):
+        if clean_raw_type in ("auth", "schema", "parse", "validation"):
             return False
-        if raw_type == "http":
+        if clean_raw_type == "http":
             code = error_val.get("code") or error_val.get("status_code")
             if isinstance(code, str) and code.isdigit():
                 code = int(code)
@@ -295,12 +305,12 @@ def _is_network_error(error_val: Any, client: Any = None) -> bool:
             return True
 
     if client is not None:
-        c_type = getattr(client, "last_error_type", None)
-        if isinstance(c_type, str) and c_type.strip() in ("auth", "schema", "parse", "validation"):
+        clean_c_type = _normalize_error_type(getattr(client, "last_error_type", None))
+        if clean_c_type in ("auth", "schema", "parse", "validation"):
             return False
-        if isinstance(c_type, str) and c_type == "network":
+        if clean_c_type == "network":
             return True
-        if isinstance(c_type, str) and c_type == "http":
+        if clean_c_type == "http":
             c_err = getattr(client, "last_error", None)
             if isinstance(c_err, str) and _classify_http_error_message(c_err) == "network":
                 return True
@@ -379,11 +389,36 @@ def resolve_quota_user_agent(custom_user_agent: str | None = None) -> str:
     return DEFAULT_QUOTA_USER_AGENT
 
 
+def _validate_http_url(url: str) -> urllib.parse.SplitResult:
+    """Validates that a URL uses http/https with a non-empty netloc and hostname."""
+    if any(ord(ch) < 32 for ch in url):
+        raise ValueError("Invalid URL containing control characters.")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(
+            f"Invalid URL scheme '{parsed.scheme}'. Only http:// and https:// are permitted."
+        )
+    _ = parsed.port
+    return parsed
+
+
 def _normalize_quota_endpoint_url(candidate: str) -> str:
-    """Normalizes a CloudCode base or full URL to the quota summary endpoint path."""
+    """Normalizes and validates a CloudCode base or full URL to the quota summary endpoint path."""
     cleaned = candidate.strip().rstrip("/")
-    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+    if not cleaned:
+        raise ValueError("Invalid URL: endpoint cannot be empty.")
+    if any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Invalid URL containing control characters.")
+
+    if "://" in cleaned or cleaned.startswith("/"):
+        _validate_http_url(cleaned)
+    else:
+        authority = cleaned.split("/", 1)[0]
+        if ":" in authority and not _HOST_PORT_AUTHORITY_PATTERN.match(authority):
+            _validate_http_url(cleaned)
         cleaned = f"https://{cleaned}"
+        _validate_http_url(cleaned)
+
     if cleaned.endswith(QUOTA_SUMMARY_PATH):
         return cleaned
     return f"{cleaned}{QUOTA_SUMMARY_PATH}"
@@ -440,8 +475,8 @@ def resolve_quota_endpoint(
     elif supervisor is not None and hasattr(supervisor, "get_cloud_code_endpoint"):
         try:
             detected = supervisor.get_cloud_code_endpoint()
-            if detected:
-                candidate = detected
+            if isinstance(detected, str) and detected.strip():
+                candidate = detected.strip()
         except Exception:
             pass
     else:
@@ -449,8 +484,8 @@ def resolve_quota_endpoint(
             from agy_switcher.supervisor import ProcessSupervisor
             ps = ProcessSupervisor()
             detected = ps.get_cloud_code_endpoint()
-            if detected:
-                candidate = detected
+            if isinstance(detected, str) and detected.strip():
+                candidate = detected.strip()
         except Exception:
             pass
 
@@ -843,6 +878,7 @@ class QuotaClient:
             "grant_type": "refresh_token",
         }).encode("utf-8")
 
+        _validate_http_url(self.token_endpoint)
         req = urllib.request.Request(self.token_endpoint, data=data, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
@@ -1044,6 +1080,7 @@ class QuotaClient:
 
     def _execute_quota_request(self, endpoint: str, access_token: str) -> dict[str, Any]:
         """Sends HTTP POST to a single CloudCode endpoint and parses response."""
+        _validate_http_url(endpoint)
         req = urllib.request.Request(
             endpoint,
             data=b'{"project": ""}',
@@ -1458,8 +1495,7 @@ def _classify_probe_failure(client: Any, exc: Exception | None = None) -> tuple[
 
     raw_err = getattr(client, "last_error", None)
     err_msg = raw_err if isinstance(raw_err, str) and raw_err else "Fetch failed"
-    raw_type = getattr(client, "last_error_type", None)
-    clean_type = raw_type.strip().lower() if isinstance(raw_type, str) else ""
+    clean_type = _normalize_error_type(getattr(client, "last_error_type", None))
     if clean_type == "http":
         err_type = _classify_http_error_message(err_msg)
     elif clean_type:
@@ -1835,7 +1871,7 @@ def sort_accounts_by_quota(
     return sorted(accounts, key=_sort_key)
 
 
-def _build_cached_gemini_fallback(cached_acc: dict[str, Any]) -> dict[str, Any] | None:
+def _build_cached_gemini_fallback(cached_acc: Mapping[str, object]) -> dict[str, object] | None:
     """Builds an in-memory cached Gemini fallback dict and propagates valid positive finite cached_at."""
     raw_gemini = cached_acc.get("gemini")
     if (
@@ -1843,7 +1879,7 @@ def _build_cached_gemini_fallback(cached_acc: dict[str, Any]) -> dict[str, Any] 
         and not raw_gemini.get("error")
         and "quota" in raw_gemini
     ):
-        gemini_copy = dict(raw_gemini)
+        gemini_copy: dict[str, object] = dict(raw_gemini)
         gemini_copy["cached"] = True
     elif "quota" in cached_acc and not cached_acc.get("error"):
         gemini_copy = {

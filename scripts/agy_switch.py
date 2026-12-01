@@ -6,38 +6,198 @@ legacy imports, dynamic test patches, and CLI executions.
 Optimized fast-path dispatch for hook-pre-invocation via deferred lazy-imports.
 """
 
-from __future__ import annotations
-
-import importlib
-import json
 import math
 import os
 import sys
 import time
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from pathlib import Path
-    from typing import Any, Callable
-    from agy_switcher.vault import AgySwitchEngine
-
-# Ensure physical script dir and repo root are in sys.path (resolving symlinks)
-_real_script_dir = os.path.dirname(os.path.realpath(__file__))
-if _real_script_dir not in sys.path:
-    sys.path.insert(0, _real_script_dir)
-_parent_dir = os.path.dirname(_real_script_dir)
-if _parent_dir not in sys.path:
-    sys.path.insert(0, _parent_dir)
 
 
-# Register bidirectional module aliases in sys.modules for backward compatibility and mock test interception
-_curr_mod = sys.modules.get(__name__)
-if _curr_mod is not None:
-    sys.modules.setdefault("agy_switch", _curr_mod)
-    sys.modules.setdefault("scripts.agy_switch", _curr_mod)
+_JSON_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
 
 
-def _resolve_symbol(symbol_name: str, fallback_factory: Callable[[], Any]) -> Any:
+def _fast_json_loads(raw: str) -> object:
+    """Zero-import RFC 8259 JSON parser for fast-path startup without loading json/re/enum."""
+    if len(raw) > 16384:
+        import json as _stdlib_json
+        return _stdlib_json.loads(raw)
+
+    n = len(raw)
+    ws = " \t\n\r"
+
+    def skip_ws(pos: int) -> int:
+        while pos < n and raw[pos] in ws:
+            pos += 1
+        return pos
+
+    def parse_str(pos: int) -> tuple[str, int]:
+        pos += 1
+        out: list[str] = []
+        start = pos
+        while pos < n:
+            ch = raw[pos]
+            if ch == '"':
+                if out:
+                    out.append(raw[start:pos])
+                    return "".join(out), pos + 1
+                return raw[start:pos], pos + 1
+            if ord(ch) < 0x20:
+                raise ValueError("Unescaped control character in JSON string")
+            if ch == "\\":
+                out.append(raw[start:pos])
+                pos += 1
+                if pos >= n:
+                    raise ValueError("Unterminated JSON escape")
+                esc = raw[pos]
+                if esc in _JSON_ESCAPES:
+                    out.append(_JSON_ESCAPES[esc])
+                    pos += 1
+                elif esc == "u":
+                    hex_end = pos + 5
+                    if hex_end > n:
+                        raise ValueError("Truncated \\u escape")
+                    code = int(raw[pos + 1 : hex_end], 16)
+                    pos = hex_end
+                    if 0xD800 <= code <= 0xDBFF and pos + 6 <= n and raw[pos : pos + 2] == "\\u":
+                        low = int(raw[pos + 2 : pos + 6], 16)
+                        if 0xDC00 <= low <= 0xDFFF:
+                            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                            pos += 6
+                    out.append(chr(code))
+                else:
+                    raise ValueError(f"Invalid JSON escape '\\{esc}'")
+                start = pos
+                continue
+            pos += 1
+        raise ValueError("Unterminated JSON string")
+
+    def parse_num(pos: int) -> tuple[int | float, int]:
+        start = pos
+        if raw[pos] == "-":
+            pos += 1
+        if pos >= n or not raw[pos].isdigit():
+            raise ValueError("Invalid JSON number")
+        if raw[pos] == "0":
+            pos += 1
+            if pos < n and raw[pos].isdigit():
+                raise ValueError("Leading zero in JSON number")
+        else:
+            while pos < n and raw[pos].isdigit():
+                pos += 1
+        is_float = False
+        if pos < n and raw[pos] == ".":
+            is_float = True
+            pos += 1
+            if pos >= n or not raw[pos].isdigit():
+                raise ValueError("Invalid decimal in JSON number")
+            while pos < n and raw[pos].isdigit():
+                pos += 1
+        if pos < n and raw[pos] in "eE":
+            is_float = True
+            pos += 1
+            if pos < n and raw[pos] in "+-":
+                pos += 1
+            if pos >= n or not raw[pos].isdigit():
+                raise ValueError("Invalid exponent in JSON number")
+            while pos < n and raw[pos].isdigit():
+                pos += 1
+        token = raw[start:pos]
+        if is_float:
+            val = float(token)
+            if not math.isfinite(val):
+                raise ValueError("Non-finite JSON number")
+            return val, pos
+        return int(token), pos
+
+    def parse_val(pos: int, depth: int) -> tuple[object, int]:
+        if depth > 64:
+            raise ValueError("JSON nesting depth exceeded")
+        pos = skip_ws(pos)
+        if pos >= n:
+            raise ValueError("Unexpected end of JSON input")
+        ch = raw[pos]
+        if ch == '"':
+            return parse_str(pos)
+        if ch == "{":
+            obj: dict[str, object] = {}
+            pos = skip_ws(pos + 1)
+            if pos < n and raw[pos] == "}":
+                return obj, pos + 1
+            while True:
+                pos = skip_ws(pos)
+                if pos >= n or raw[pos] != '"':
+                    raise ValueError("Expected JSON object key")
+                key, pos = parse_str(pos)
+                pos = skip_ws(pos)
+                if pos >= n or raw[pos] != ":":
+                    raise ValueError("Expected ':' in JSON object")
+                val, pos = parse_val(pos + 1, depth + 1)
+                obj[key] = val
+                pos = skip_ws(pos)
+                if pos >= n:
+                    raise ValueError("Unterminated JSON object")
+                if raw[pos] == "}":
+                    return obj, pos + 1
+                if raw[pos] != ",":
+                    raise ValueError("Expected ',' or '}' in JSON object")
+                pos += 1
+        if ch == "[":
+            arr: list[object] = []
+            pos = skip_ws(pos + 1)
+            if pos < n and raw[pos] == "]":
+                return arr, pos + 1
+            while True:
+                val, pos = parse_val(pos, depth + 1)
+                arr.append(val)
+                pos = skip_ws(pos)
+                if pos >= n:
+                    raise ValueError("Unterminated JSON array")
+                if raw[pos] == "]":
+                    return arr, pos + 1
+                if raw[pos] != ",":
+                    raise ValueError("Expected ',' or ']' in JSON array")
+                pos += 1
+        if ch == "t" and raw.startswith("true", pos):
+            return True, pos + 4
+        if ch == "f" and raw.startswith("false", pos):
+            return False, pos + 5
+        if ch == "n" and raw.startswith("null", pos):
+            return None, pos + 4
+        if ch == "-" or ch.isdigit():
+            return parse_num(pos)
+        raise ValueError(f"Unexpected JSON token at position {pos}")
+
+    value, end = parse_val(0, 0)
+    end = skip_ws(end)
+    if end != n:
+        raise ValueError(f"Unexpected trailing JSON content at position {end}")
+    return value
+
+
+def _ensure_import_paths() -> None:
+    """Ensures physical script dir, repo root, and module aliases are registered."""
+    real_script_dir = os.path.dirname(os.path.realpath(__file__))
+    if real_script_dir not in sys.path:
+        sys.path.insert(0, real_script_dir)
+    parent_dir = os.path.dirname(real_script_dir)
+    if parent_dir not in sys.path:
+        sys.path.insert(0, parent_dir)
+
+    curr_mod = sys.modules.get(__name__)
+    if curr_mod is not None:
+        sys.modules.setdefault("agy_switch", curr_mod)
+        sys.modules.setdefault("scripts.agy_switch", curr_mod)
+
+
+def _resolve_symbol(symbol_name: str, fallback_factory: object) -> object:
     """Resolves symbol from sys.modules['agy_switch'], 'scripts.agy_switch', or caller module if mocked/present; falls back to sub-package default."""
     for mod_name in ("agy_switch", "scripts.agy_switch", __name__):
         mod = sys.modules.get(mod_name)
@@ -47,12 +207,14 @@ def _resolve_symbol(symbol_name: str, fallback_factory: Callable[[], Any]) -> An
         mod = sys.modules.get(mod_name)
         if mod is not None and hasattr(mod, symbol_name):
             return getattr(mod, symbol_name)
-    return fallback_factory()
+    if callable(fallback_factory):
+        return fallback_factory()
+    return None
 
 
 def hook_pre_invocation_dispatch(
     argv: list[str] | None = None,
-    engine: AgySwitchEngine | None = None,
+    engine: object = None,
 ) -> int:
     """Fast-path dispatch for Antigravity PreInvocation hook (<40ms cold start).
 
@@ -62,8 +224,9 @@ def hook_pre_invocation_dispatch(
     # 1. Determine environment / vault configuration
     if engine is not None:
         vault_dir_str: str | None = str(getattr(engine, "_vault_dir", ""))
-        if not vault_dir_str and hasattr(engine, "cache_file"):
-            vault_dir_str = os.path.dirname(str(engine.cache_file))
+        engine_cache_file = getattr(engine, "cache_file", None)
+        if not vault_dir_str and engine_cache_file:
+            vault_dir_str = os.path.dirname(str(engine_cache_file))
     else:
         env_vault = os.environ.get("AGY_VAULT_DIR")
         if env_vault is not None and env_vault.strip():
@@ -76,16 +239,19 @@ def hook_pre_invocation_dispatch(
     threshold = 0.25
     default_model = "gemini"
 
-    if engine is not None and hasattr(engine, "get_auto_switch"):
-        auto_switch = bool(engine.get_auto_switch())
-        if hasattr(engine, "get_quota_threshold"):
+    get_auto_switch_fn = getattr(engine, "get_auto_switch", None) if engine is not None else None
+    if callable(get_auto_switch_fn):
+        auto_switch = bool(get_auto_switch_fn())
+        get_quota_threshold_fn = getattr(engine, "get_quota_threshold", None)
+        if callable(get_quota_threshold_fn):
             try:
-                threshold = float(engine.get_quota_threshold())
+                threshold = float(get_quota_threshold_fn())
             except (ValueError, TypeError):
                 threshold = 0.25
-        if hasattr(engine, "get_default_model"):
+        get_default_model_fn = getattr(engine, "get_default_model", None)
+        if callable(get_default_model_fn):
             try:
-                default_model = str(engine.get_default_model())
+                default_model = str(get_default_model_fn())
             except Exception:
                 default_model = "gemini"
     elif vault_dir_str:
@@ -94,7 +260,7 @@ def hook_pre_invocation_dispatch(
             try:
                 with open(config_path, "r", encoding="utf-8") as fp:
                     raw_cfg = fp.read()
-                cfg_obj = json.loads(raw_cfg)
+                cfg_obj = _fast_json_loads(raw_cfg)
                 if isinstance(cfg_obj, dict):
                     auto_switch = bool(cfg_obj.get("auto_switch", False))
                     raw_thresh = cfg_obj.get("quota_threshold")
@@ -109,7 +275,7 @@ def hook_pre_invocation_dispatch(
                 default_model = "gemini"
 
     if not auto_switch:
-        sys.stdout.write(json.dumps({}) + "\n")
+        sys.stdout.write("{}\n")
         sys.stdout.flush()
         return 0
 
@@ -120,7 +286,7 @@ def hook_pre_invocation_dispatch(
         raw_stdin = ""
 
     try:
-        stdin_payload = json.loads(raw_stdin) if raw_stdin and raw_stdin.strip() else {}
+        stdin_payload = _fast_json_loads(raw_stdin) if raw_stdin and raw_stdin.strip() else {}
     except Exception:
         stdin_payload = {}
 
@@ -143,8 +309,10 @@ def hook_pre_invocation_dispatch(
 
     # 4. Determine active account name
     active_name: str | None = None
-    if engine is not None and hasattr(engine, "get_active_name"):
-        active_name = engine.get_active_name()
+    get_active_name_fn = getattr(engine, "get_active_name", None) if engine is not None else None
+    if callable(get_active_name_fn):
+        raw_active = get_active_name_fn()
+        active_name = str(raw_active) if raw_active is not None else None
     elif vault_dir_str:
         active_path = os.path.join(vault_dir_str, "active")
         if os.path.isfile(active_path):
@@ -160,8 +328,9 @@ def hook_pre_invocation_dispatch(
     corrupted_cache_warning: str | None = None
 
     cache_candidates: list[str] = []
-    if engine is not None and getattr(engine, "cache_file", None):
-        cache_candidates.append(str(engine.cache_file))
+    engine_cache_file = getattr(engine, "cache_file", None) if engine is not None else None
+    if engine_cache_file:
+        cache_candidates.append(str(engine_cache_file))
     if vault_dir_str:
         cache_candidates.extend([
             os.path.join(vault_dir_str, "quota_summary.json"),
@@ -181,7 +350,7 @@ def hook_pre_invocation_dispatch(
                 cache_raw = fp.read()
             if not cache_raw.strip():
                 raise ValueError("Cache file is empty")
-            cached_data = json.loads(cache_raw)
+            cached_data = _fast_json_loads(cache_raw)
             if not isinstance(cached_data, dict):
                 raise ValueError(f"Cache root must be an object, got {type(cached_data).__name__}")
 
@@ -221,10 +390,7 @@ def hook_pre_invocation_dispatch(
                     now = time.time()
                     is_fresh = (-5.0 <= (now - cached_at_val) <= 300.0)
                     if is_fresh:
-                        target_info: dict[str, Any] | None = None
-                        candidate_m = active_cache.get(model_key)
-                        if candidate_m is not None and not isinstance(candidate_m, dict):
-                            raise ValueError(f"Model entry for '{model_key}' must be an object, got {type(candidate_m).__name__}")
+                        target_info: dict[str, object] | None = None
                         if isinstance(candidate_m, dict):
                             target_info = candidate_m
                         elif (
@@ -265,7 +431,7 @@ def hook_pre_invocation_dispatch(
 
     if tier1_passed:
         # Tier 1 Cache Hit: 0ms overhead, strictly sub-40ms execution
-        sys.stdout.write(json.dumps({}) + "\n")
+        sys.stdout.write("{}\n")
         sys.stdout.flush()
         return 0
 
@@ -274,6 +440,8 @@ def hook_pre_invocation_dispatch(
         sys.stderr.write(corrupted_cache_warning)
         sys.stderr.flush()
 
+    _ensure_import_paths()
+    import importlib
     import io
     sys.stdin = io.StringIO(raw_stdin)
 
@@ -286,14 +454,22 @@ def hook_pre_invocation_dispatch(
         lambda: importlib.import_module("agy_switcher.hook").handle_pre_invocation_hook,
     )
     try:
+        if not callable(engine_cls) or not callable(hook_fn):
+            raise TypeError("Failed to resolve hook failover handlers")
         engine_inst = engine if engine is not None else engine_cls()
         return int(hook_fn(engine_inst))
     except Exception as exc:
         sys.stderr.write(f"[agy-switch hook] Error during hook failover execution: {exc}\n")
         sys.stderr.flush()
-        sys.stdout.write(json.dumps({}) + "\n")
+        sys.stdout.write("{}\n")
         sys.stdout.flush()
         return 0
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "hook-pre-invocation":
+    sys.exit(hook_pre_invocation_dispatch(sys.argv[1:]))
+
+_ensure_import_paths()
 
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
@@ -310,6 +486,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "datetime": ("datetime", "datetime"),
     "timedelta": ("datetime", "timedelta"),
     "timezone": ("datetime", "timezone"),
+    "json": ("json", None),
     "re": ("re", None),
     "shlex": ("shlex", None),
     "shutil": ("shutil", None),
@@ -455,8 +632,10 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> Any:
-    val: Any = None
+def __getattr__(name: str) -> object:
+    import importlib
+
+    val: object = None
     resolved = False
 
     if name in _LAZY_EXPORTS:
@@ -523,7 +702,5 @@ def __dir__() -> list[str]:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "hook-pre-invocation":
-        sys.exit(hook_pre_invocation_dispatch(sys.argv[1:]))
     import agy_switcher
     sys.exit(agy_switcher.main())
