@@ -1278,7 +1278,7 @@ The legacy Out-Of-Band OAuth URL builders `build_oauth_url()` in `scripts/agy_sw
 - THEN neither `stdout` nor `stderr` contains `urn:ietf:wg:oauth:2.0:oob` or any statically constructed Google OAuth URL.
 
 ### Requirement: Atomic Check-Before-Write and Pre-Flight Auth Gate in Account Switching
-The vault switching engine (`AgySwitchEngine.switch_tokens` in `scripts/agy_switcher/vault.py`), telemetry probe (`probe_account_auth` and `QuotaClient` in `scripts/agy_switcher/telemetry.py`), exception hierarchy (`AccountAuthError(AgySwitchError)` in `scripts/agy_switcher/exceptions.py`), In-Process SDK Facade (`switch_account` in `scripts/agy_switcher/api.py`), and CLI dispatcher (`build_parser` and `main` in `scripts/agy_switcher/cli.py`) MUST enforce atomic check-before-write ordering and a **Pre-Flight Auth Gate**. Before `AgySwitchEngine.switch_tokens(name, restart_server=True, force=False, verify_auth=False, force_restart_now=False)` calls `_sync_tokens_to_targets()`, `set_active_name()`, or updates legacy `state.json`, it MUST complete all pre-flight checks in order: (1) verify the target account directory and `token.json` exist (`AccountNotFoundError`); (2) validate token JSON schema via `validate_token_file()` (`InvalidTokenError`); (3) verify turn safety via `verify_turn_safety(force=force)` whenever `restart_server=True` and the switch is not downgraded to deferred safe-turn reload (`ActiveTurnRunningError`); and (4) when `verify_auth=True`, run `probe_account_auth(self, name)`. Any pre-flight rejection MUST leave live Desktop/CLI token files, `~/.antigravity-vault/active`, and legacy `state.json` unmodified. Manual CLI invocations (`agy-switch switch <name>`) MUST default `verify_auth=True`, whereas `AgySwitchEngine.switch_tokens(..., verify_auth=False)` and `api.py:switch_account()` MUST retain `verify_auth=False` by default so internal callers (`hook.py`, `watcher.py`) and SDK consumers avoid redundant HTTP round-trips. On HTTP `401` or `403`, `probe_account_auth` MUST execute 1x best-effort `QuotaClient.refresh_access_token()` if a non-empty `refresh_token` is present (persisting the updated access token via `update_account_access_token()` and re-probing); if still rejected with a confirmed authentication error (`401`/`403` or `invalid_grant`), `switch_tokens()` MUST fail closed by raising `AccountAuthError` instructing `agy-switch login <alias>`, persist `auth_errors[<alias>]` in `cache/failover_state.json`, and abort before disk mutation or server restart. Transient network, timeout, or HTTP `5xx` errors MUST emit a warning to `stderr` and fail-open so offline manual switching remains operational. The CLI MUST expose `--skip-auth-check` strictly decoupled from `--force` (which governs active-turn override only).
+The vault switching engine (`AgySwitchEngine.switch_tokens` in `scripts/agy_switcher/vault.py`), telemetry probe (`probe_account_auth` and `QuotaClient` in `scripts/agy_switcher/telemetry.py`), exception hierarchy (`AccountAuthError(AgySwitchError)` in `scripts/agy_switcher/exceptions.py`), In-Process SDK Facade (`switch_account` in `scripts/agy_switcher/api.py`), and CLI dispatcher (`build_parser` and `main` in `scripts/agy_switcher/cli.py`) MUST enforce atomic check-before-write ordering and a **Pre-Flight Auth Gate**. Before `AgySwitchEngine.switch_tokens(name, restart_server=True, force=False, verify_auth=False, force_restart_now=False)` calls `_sync_tokens_to_targets()`, `set_active_name()`, or updates legacy `state.json`, it MUST complete all pre-flight checks in order: (1) verify the target account directory and `token.json` exist (`AccountNotFoundError`); (2) validate token JSON schema via `validate_token_file()` (`InvalidTokenError`); (3) verify turn safety via `verify_turn_safety(force=force)` whenever `restart_server=True` and the switch is not downgraded to deferred safe-turn reload (`ActiveTurnRunningError`); and (4) when `verify_auth=True`, run `probe_account_auth(self, name)`. Any pre-flight rejection MUST leave live Desktop/CLI token files, `~/.antigravity-vault/active`, and legacy `state.json` unmodified. Manual CLI invocations (`agy-switch switch <name>`) MUST default `verify_auth=True`, whereas `AgySwitchEngine.switch_tokens(..., verify_auth=False)` and `api.py:switch_account()` MUST retain `verify_auth=False` by default so internal callers (`hook.py`, `watcher.py`) and SDK consumers avoid redundant HTTP round-trips. On HTTP `401` or `403`, `probe_account_auth` MUST execute 1x best-effort `QuotaClient.refresh_access_token()` if a non-empty `refresh_token` is present (persisting the updated access token via `update_account_access_token()` and re-probing); if still rejected with a confirmed authentication error (`401`/`403` or `invalid_grant`), `switch_tokens()` MUST fail closed by raising `AccountAuthError` instructing `agy-switch login <alias>`, persist `auth_errors[<alias>]` in `cache/failover_state.json`, and abort before disk mutation or server restart. Transient network, timeout, or HTTP `5xx` errors MUST emit a warning to `stderr` and fail-open so offline manual switching remains operational. The CLI MUST expose `--skip-auth-check` strictly decoupled from `--force` (which governs active-turn override only). Extending ADR-0021 per ADR-0023, `probe_account_auth()` MUST also fail-open explicitly on **Quota Gating Drift** (`error_type == "schema"`): because HTTP 200 with missing `"Gemini Models"` or empty `"groups": []` confirms the OAuth credential was accepted by CloudCode and reflects an upstream contract/User-Agent mismatch affecting all accounts uniformly, `probe_account_auth()` MUST NOT attempt `refresh_access_token()` on an initial `schema` verdict and MUST immediately emit a clear `stderr` warning citing `AGY_QUOTA_USER_AGENT` and return `{"ok": True, "account": acc_name, "error": err_msg, "error_type": "schema", "refreshed": False, "fail_open": True}` (or `"refreshed": True` if `schema` occurs on the post-refresh re-probe). Consequently, `AgySwitchEngine.switch_tokens(..., verify_auth=True)` MUST NOT raise `AccountAuthError` and MUST NOT add the target account to `cache/failover_state.json["auth_errors"]` during upstream **Quota Gating Drift**.
 
 #### Scenario: [AUTH-GATE-001] Healthy pre-flight auth probe permits atomic token switch and server reload
 - GIVEN vault account `"work-acc"` with a valid `token.json` whose CloudCode quota probe returns HTTP 200
@@ -1343,6 +1343,35 @@ The vault switching engine (`AgySwitchEngine.switch_tokens` in `scripts/agy_swit
 - WHEN `agy-switch switch no-refresh-acc` runs with `verify_auth=True`
 - THEN `QuotaClient.refresh_access_token()` is not called
 - AND `switch_tokens()` immediately fails closed with `AccountAuthError`, records `"no-refresh-acc"` in `cache/failover_state.json["auth_errors"]`, and leaves live tokens unchanged.
+
+#### Scenario: [AUTH-GATE-SCHEMA-001] `probe_account_auth()` fails open with stderr warning on `error_type="schema"` without refreshing token
+- GIVEN vault account `"work-acc"` has valid local `token.json` with both `access_token` and `refresh_token`
+- AND `QuotaClient.fetch_quota()` returns `{}` with `last_error_type = "schema"` due to **Quota Gating Drift**
+- WHEN `probe_account_auth(engine, "work-acc", client=client)` executes
+- THEN `client.refresh_access_token()` is NOT called
+- AND a descriptive warning mentioning `AGY_QUOTA_USER_AGENT` is emitted to `sys.stderr`
+- AND `probe_account_auth()` returns `{"ok": True, "account": "work-acc", "error": <err_msg>, "error_type": "schema", "refreshed": False, "fail_open": True}`.
+
+#### Scenario: [AUTH-GATE-SCHEMA-002] Manual `agy-switch switch <alias>` succeeds without `AccountAuthError` or Auth Quarantine during `schema` drift
+- GIVEN active account `"primary-acc"` and standby account `"work-acc"` with valid local `token.json` and an idle `language_server`
+- AND CloudCode returns HTTP `200 OK` with `{"groups": []}` (**Quota Gating Drift**)
+- WHEN the operator runs `agy-switch switch work-acc` (defaulting `verify_auth=True`)
+- THEN `probe_account_auth()` fails open with `error_type == "schema"` and a `stderr` warning
+- AND `AgySwitchEngine.switch_tokens()` completes the atomic switch to `"work-acc"` with exit code `0`
+- AND `cache/failover_state.json["auth_errors"]` does NOT quarantine `"work-acc"`.
+
+#### Scenario: [AUTH-GATE-SCHEMA-ERR-001] Post-refresh re-probe encountering `error_type="schema"` fails open without quarantining refreshed token
+- GIVEN standby account `"work-acc"` initially returns HTTP `401` on `QuotaClient.fetch_quota()`, succeeds on its 1x `refresh_access_token()` call, persists the refreshed access token, and then receives HTTP `200 OK` with `{"groups": []}` (`error_type="schema"`) on the re-probe
+- WHEN `probe_account_auth(engine, "work-acc", client=client)` completes
+- THEN it emits a `stderr` warning and returns `{"ok": True, "account": "work-acc", "error": <err_msg>, "error_type": "schema", "refreshed": True, "fail_open": True}`
+- AND `switch_tokens()` does NOT raise `AccountAuthError` or quarantine `"work-acc"`.
+
+#### Scenario: [AUTH-GATE-SCHEMA-EDGE-001] Confirmed HTTP 401/403 auth failure remains fail-closed even when `AGY_QUOTA_USER_AGENT` is customized
+- GIVEN `AGY_QUOTA_USER_AGENT="antigravity/hub/2.99.0"` is configured in `os.environ`
+- AND standby account `"revoked-acc"` returns confirmed HTTP `403 Forbidden` from CloudCode
+- WHEN `agy-switch switch revoked-acc` runs with `verify_auth=True`
+- THEN `probe_account_auth()` returns `ok=False, error_type="auth", fail_open=False`
+- AND `switch_tokens()` fails closed with `AccountAuthError` (exit code `1`) and quarantines `"revoked-acc"`, preserving strict auth security.
 
 ### Requirement: Ancestor Lineage Self-Kill Guard and Deferred Safe-Turn Reload
 The process supervisor (`ProcessSupervisor.is_invoked_by_language_server` in `scripts/agy_switcher/supervisor.py`), security parser (`parse_pending_reload_payload` in `scripts/agy_switcher/security.py`), vault engine (`AgySwitchEngine.switch_tokens`, `AgySwitchEngine.write_pending_reload` in `scripts/agy_switcher/vault.py`), PreInvocation hook (`handle_pre_invocation_hook` in `scripts/agy_switcher/hook.py`), In-Process SDK Facade (`auto_rotate_on_exhaustion`, `switch_account` in `scripts/agy_switcher/api.py`), CLI router (`scripts/agy_switcher/cli.py`), and agent documentation (`skills/agy-switch/SKILL.md`) MUST prevent in-turn synchronous parricide and guarantee Desktop–CLI convergence via **Deferred Safe-Turn Reload** (amending ADR 0021 via ADR 0022). The default TTL for `cache/pending_reload.json` MUST be extended from `120` seconds to **`1800` seconds (30 minutes)** (`DEFAULT_PENDING_RELOAD_TTL_SECONDS = 1800`) across `write_pending_reload()`, `parse_pending_reload_payload()`, and CLI output messages so long-running agent turns do not prematurely expire queued reloads. `cache/pending_reload.json` (mode `0600`, TTL `1800` seconds) MUST be enqueued across ALL non-immediate-restart switch paths: (1) in-turn manual/auto CLI switches (`is_invoked_by_language_server() == True`, `reason="in_turn_deferred_reload"`); (2) `PreInvocation` hook rotations in `handle_pre_invocation_hook()` (`reason="hook_pre_invocation_rotation"`); and (3) In-Process SDK swaps in `api.auto_rotate_on_exhaustion()` and `api.switch_account()` when `reload_server=False` (`reason="sdk_disk_only_swap"`), keeping SDK consumers (such as `agy-telemote`) completely non-blocking (`reloaded_server=False`, zero process signals) while ensuring Desktop converges at the next **Global Quiescence** boundary via `LogWatcher`. Explicit CLI `--no-restart` MUST remain the sole opt-out suppressing `cache/pending_reload.json` creation. External terminal invocations (non-descendants of `language_server`) without `--no-restart` MUST preserve ADR 0010 synchronous `restart_language_server(force=force)` behavior (`restart_deferred=False`), and `--force-restart-now` MUST remain available as an explicit emergency mid-turn override.
@@ -1464,7 +1493,7 @@ The process supervisor (`ProcessSupervisor.is_invoked_by_language_server` in `sc
 - THEN `cache/pending_reload.json` is NOT created or modified.
 
 ### Requirement: Failover Audit Trail and Persistent Auth Quarantine in PreInvocation Hook
-The PreInvocation hook (`handle_pre_invocation_hook` in `scripts/agy_switcher/hook.py`), secure logger (`append_secure_log_entry` in `scripts/agy_switcher/presence.py`), vault engine (`AgySwitchEngine` in `scripts/agy_switcher/vault.py`), telemetry fetcher (`fetch_account_quota` in `scripts/agy_switcher/telemetry.py`), and CLI formatters (`format_status_report`, `format_accounts_table`, `format_accounts_listicle` in `scripts/agy_switcher/formatters.py`) MUST implement **Failover Audit & Auth Quarantine**. On every hook rotation/failover (`target_account != active_name`), `handle_pre_invocation_hook()` MUST perform dual persistence: (1) append a structured chronological audit line (`trigger: auth_corruption` or `trigger: quota_rotation`) to `watch.log` via `presence.py:append_secure_log_entry()` (mode `0600`, symlink-safe, isolated under **Mock Vault Isolation**); and (2) atomically update `cache/failover_state.json` (mode `0600`, separate from `last_known_quota.json` to preserve ADR 0020 `<40ms` Tier 1 fast-path and cache sanitization compatibility) recording `last_failover` (`timestamp`, `from_account`, `to_account`, `trigger`, `reason`) and, when `auth_corruption` occurred, persisting `auth_errors[<alias>]` (`timestamp`, `error`, `error_type`). On `auth_corruption`, the hook's `injectSteps[0].ephemeralMessage` MUST explicitly identify the failed account, the auth failure reason, and `agy-switch login <alias>` remediation while preserving the backward-compatible substring `"Auto-rotated to **{target_account}**"`. Entries in `auth_errors[<alias>]` MUST persist until explicitly cleared by a successful `login_account()`, `add_account()`, or a successful live quota probe (`fetch_account_quota()` returning valid quota without error). `AgySwitchEngine.get_status()` and `format_status_report()` MUST surface `Last Failover` whenever `last_failover` is `<= 24 hours` old and has not been superseded by a subsequent successful manual switch, and MUST surface `Pending Reload` whenever an active unexpired `cache/pending_reload.json` marker exists. `AgySwitchEngine.list_accounts()`, `format_accounts_table()`, and `format_accounts_listicle()` MUST expose `auth_error` status and render an `(Auth Error)` badge for quarantined accounts.
+The PreInvocation hook (`handle_pre_invocation_hook` in `scripts/agy_switcher/hook.py`), secure logger (`append_secure_log_entry` in `scripts/agy_switcher/presence.py`), vault engine (`AgySwitchEngine` in `scripts/agy_switcher/vault.py`), telemetry fetcher (`fetch_account_quota` in `scripts/agy_switcher/telemetry.py`), and CLI formatters (`format_status_report`, `format_accounts_table`, `format_accounts_listicle` in `scripts/agy_switcher/formatters.py`) MUST implement **Failover Audit & Auth Quarantine**. On every hook rotation/failover (`target_account != active_name`), `handle_pre_invocation_hook()` MUST perform dual persistence: (1) append a structured chronological audit line (`trigger: auth_corruption` or `trigger: quota_rotation`) to `watch.log` via `presence.py:append_secure_log_entry()` (mode `0600`, symlink-safe, isolated under **Mock Vault Isolation**); and (2) atomically update `cache/failover_state.json` (mode `0600`, separate from `last_known_quota.json` to preserve ADR 0020 `<40ms` Tier 1 fast-path and cache sanitization compatibility) recording `last_failover` (`timestamp`, `from_account`, `to_account`, `trigger`, `reason`) and, when `auth_corruption` occurred, persisting `auth_errors[<alias>]` (`timestamp`, `error`, `error_type`). On `auth_corruption`, the hook's `injectSteps[0].ephemeralMessage` MUST explicitly identify the failed account, the auth failure reason, and `agy-switch login <alias>` remediation while preserving the backward-compatible substring `"Auto-rotated to **{target_account}**"`. Entries in `auth_errors[<alias>]` MUST persist until explicitly cleared by a successful `login_account()`, `add_account()`, or a successful live quota probe (`fetch_account_quota()` returning valid quota without error). `AgySwitchEngine.get_status()` and `format_status_report()` MUST surface `Last Failover` whenever `last_failover` is `<= 24 hours` old and has not been superseded by a subsequent successful manual switch, and MUST surface `Pending Reload` whenever an active unexpired `cache/pending_reload.json` marker exists. `AgySwitchEngine.list_accounts()`, `format_accounts_table()`, and `format_accounts_listicle()` MUST expose `auth_error` status and render an `(Auth Error)` badge for quarantined accounts. Extending ADR-0021 per ADR-0023, `handle_pre_invocation_hook()` MUST add an explicit systemic fail-open short-circuit for **Quota Gating Drift** (`error_type == "schema"`): whenever the Tier 2 active account probe (`fetch_account_quota()`) returns `error_type == "schema"` (detected via normalized `active_quota.get("error_type") == "schema"` or `client.last_error_type == "schema"`), `handle_pre_invocation_hook()` MUST classify the condition as an upstream contract/User-Agent mismatch affecting all accounts uniformly rather than an individual account auth or quota failure. On `error_type == "schema"`, `handle_pre_invocation_hook()` MUST: (1) emit a concise warning to `sys.stderr` naming the active account, the schema/User-Agent drift error, and `AGY_QUOTA_USER_AGENT`; (2) immediately fail-open and retain the current active account even when the active account's `last_known_quota.json` cache is missing, stale, or below `threshold` while standby accounts hold higher stale cached values; (3) strictly SKIP Tier 3 (`fetch_all_accounts_quota()`, `RotationEngine.evaluate()`, `engine.switch_tokens()`, `write_pending_reload()`, `watch.log` audit append, `failover_state.json` `last_failover` / `auth_errors` mutation, and active-account cache eviction); and (4) emit `{}` to `sys.stdout` and exit with code `0`.
 
 #### Scenario: [AUDIT-HOOK-001] Auth corruption ejection appends `watch.log`, persists `failover_state.json`, and emits differentiated `ephemeralMessage`
 - GIVEN active account `"automator"` whose Tier 2 CloudCode probe returns `error_type: "auth"` (`HTTP 403 Forbidden`)
@@ -1536,6 +1565,41 @@ The PreInvocation hook (`handle_pre_invocation_hook` in `scripts/agy_switcher/ho
 - WHEN `agy-switch status` executes
 - THEN `Last Failover` remains surfaced because the failed manual switch did not supersede it
 - AND `Pending Reload` is omitted safely without crashing on the expired or malformed marker.
+
+#### Scenario: [HOOK-SCHEMA-001] Tier 2 active probe returning `error_type="schema"` immediately fails open and skips Tier 3 probing
+- GIVEN active account `"primary-acc"` has an expired Tier 1 cache (forcing a Tier 2 live probe)
+- AND Tier 2 `fetch_account_quota()` returns `("primary-acc", {"error": "Quota Gating Drift: missing Gemini Models...", "error_type": "schema"})`
+- WHEN `handle_pre_invocation_hook(engine)` executes
+- THEN it emits a concise warning to `sys.stderr` referencing `"primary-acc"` and `AGY_QUOTA_USER_AGENT`
+- AND strictly skips `fetch_all_accounts_quota()`, `RotationEngine.evaluate()`, and `engine.switch_tokens()`
+- AND writes `{}` to `sys.stdout` and returns exit code `0`.
+
+#### Scenario: [HOOK-SCHEMA-002] Low stale active cache with higher standby cache still fails open on `schema` drift without ping-pong rotation
+- GIVEN active account `"acc1"` has stale cached Gemini quota at `8%` (`< 25%` threshold) and standby `"acc2"` has stale cached Gemini quota at `18%`
+- AND Tier 2 active probe for `"acc1"` encounters **Quota Gating Drift** (`error_type == "schema"`)
+- WHEN `handle_pre_invocation_hook(engine)` executes
+- THEN it does NOT fall through to Tier 3 standby probing or rotate `"acc1"` to `"acc2"`
+- AND retains `"acc1"` as active, emitting `{}` to `sys.stdout` and exit code `0`.
+
+#### Scenario: [HOOK-SCHEMA-ERR-001] `schema` drift never triggers Auth Quarantine, failover audit, pending reload, or cache eviction
+- GIVEN active account `"primary-acc"` has an existing cached entry in `last_known_quota.json` and empty `cache/failover_state.json`
+- AND Tier 2 active probe returns `error_type == "schema"`
+- WHEN `handle_pre_invocation_hook(engine)` executes
+- THEN `cache/failover_state.json` is NOT created or updated with `auth_errors["primary-acc"]` or `last_failover`
+- AND `watch.log` receives zero hook failover lines, `cache/pending_reload.json` is NOT created, and `"primary-acc"` is NOT evicted from `last_known_quota.json`.
+
+#### Scenario: [HOOK-SCHEMA-EDGE-001] Repeated PreInvocation invocations during sustained `schema` drift remain strictly idempotent
+- GIVEN upstream CloudCode continues returning HTTP `200 OK` with `{"groups": []}` across 3 consecutive tool turns
+- AND `"primary-acc"` has no Tier 1 fresh cache
+- WHEN `handle_pre_invocation_hook(engine)` is invoked 3 times sequentially
+- THEN all 3 invocations fail open cleanly, emit `{}` to `sys.stdout`, return exit code `0`, perform zero account switches (`engine.switch_tokens.call_count == 0`), and keep `"primary-acc"` continuously active.
+
+#### Scenario: [HOOK-SCHEMA-EDGE-002] Active `schema` drift preserves pre-existing `auth_errors` quarantine for other accounts untouched
+- GIVEN `cache/failover_state.json` already contains an `auth_errors` quarantine entry for standby account `"revoked-standby"`
+- AND Tier 2 active probe for `"primary-acc"` returns `error_type == "schema"` (including uppercase/whitespace variants like `" SCHEMA "`)
+- WHEN `handle_pre_invocation_hook(engine)` executes
+- THEN `"primary-acc"` fails open without switching or mutating `cache/failover_state.json`
+- AND `"revoked-standby"` remains intact in `cache/failover_state.json["auth_errors"]` without being cleared or overwritten.
 
 ### Requirement: Vault-Authoritative Sync and Token Identity Drift Detection
 The security primitives (`extract_token_identity`, `token_credentials_match` in `scripts/agy_switcher/security.py`), data models (`TokenIdentity`, `TokenSyncStatus`, `TargetSyncSnapshot` in `scripts/agy_switcher/models.py`), vault engine (`AgySwitchEngine.check_target_sync_status`, `AgySwitchEngine.sync_active_tokens_from_vault`, `AgySwitchEngine.update_account_access_token` in `scripts/agy_switcher/vault.py`), CLI parser (`build_parser` in `scripts/agy_switcher/cli.py`), and **Self-Healing Diagnostics** (`DoctorEngine.run_diagnostics`, `DoctorEngine.fix_diagnostics` in `scripts/agy_switcher/doctor.py`) MUST enforce **Vault-Authoritative Sync** as the single source of truth. `~/.antigravity-vault/active` and `accounts/<alias>/token.json` MUST be the sole canonical authority; bidirectional sync, implicit desktop-follow adoption, and any `adopt-desktop` CLI subcommand or flag MUST NOT exist. `token_credentials_match(vault_data, target_data)` MUST verify credential identity locally (zero HTTP) by comparing non-empty trimmed `token.refresh_token`, `auth_method`, and case-insensitive trimmed resolved email identity (`resolve_token_email()` when both sides expose an email), treating benign runtime differences (such as Desktop Go `writer_id`, nanosecond `expiry` formatting, a same-account refreshed `access_token`, or one-sided omitted email when `refresh_token` and `auth_method` match) as synced while classifying any missing/empty required identity field or `refresh_token`, `auth_method`, or email mismatch (including **Zombie Write-Back**) as drift. `AgySwitchEngine.check_target_sync_status()` MUST inspect `desktop_token_file` and `cli_token_file` via symlink-safe `read_json_dict_nofollow()` without following external symlinks or making HTTP requests. `AgySwitchEngine.sync_active_tokens_from_vault()` MUST validate the Vault active account's `token.json` before atomically repairing requested live target files (`0600`) via `os.replace` (replacing symlinked target paths without mutating external symlink targets, and returning `False` with a `stderr` warning on `OSError` / `PermissionError` / `ENOSPC`). `AgySwitchEngine.update_account_access_token()` MUST only sync live target files when `name == self.get_active_name()`, and if `desktop_token_file` had drifted to a different account identity while `language_server` is running prior to syncing, it MUST enqueue `cache/pending_reload.json` (`reason="desktop_drift_on_token_refresh"`, `ttl_seconds=1800`) so token refresh never masks in-memory Desktop drift. `DoctorEngine.run_diagnostics()` Layer 3 (`dual_sync`) MUST align with `token_credentials_match()` so routine same-account Desktop `access_token` refreshes report `[PASS]`, and when `DoctorEngine.fix_diagnostics()` repairs a `dual_sync` anomaly where Desktop credentials were missing, corrupt, or drifted from Vault and `language_server` is running (whether idle or busy), it MUST heal live targets from Vault via **Atomic Swap** and enqueue `cache/pending_reload.json` (`reason="doctor_dual_sync_repair"`, `ttl_seconds=1800`) without synchronously restarting or killing `language_server`.
@@ -1774,3 +1838,188 @@ The vault read surfaces (`AgySwitchEngine.get_status` and `AgySwitchEngine.list_
 - WHEN `agy-switch list --format table`, `agy-switch list --format list`, and `agy-switch list --json` execute
 - THEN `list --json` includes `"pending_reload"` with `"target_account": "honey"`
 - AND both table and listicle views render the queued `Pending Reload` notice for `"honey"` without emitting a false disk desync warning.
+
+### Requirement: Configurable Quota User-Agent and Same-Environment Endpoint Affinity
+`scripts/agy_switcher/telemetry.py` MUST define `DEFAULT_QUOTA_USER_AGENT = "antigravity/hub/2.24.0"`, `resolve_quota_user_agent(custom_user_agent: str | None = None) -> str`, and `resolve_fallback_quota_endpoint(custom_fallback: str | None = None) -> str | None`, re-exported with identical object identity across `scripts/agy_switcher/__init__.py` and `scripts/agy_switch.py`. `resolve_quota_user_agent()` MUST resolve the `User-Agent` string strictly in-process with zero subprocess calls (never spawning `agy --version`) and zero filesystem I/O in priority order: (1) trimmed non-empty `custom_user_agent` argument, (2) trimmed non-empty `AGY_QUOTA_USER_AGENT` environment variable, (3) `DEFAULT_QUOTA_USER_AGENT`; any non-string, empty, whitespace-only, or header-injection candidate containing CR/LF (`\r` or `\n`) MUST be rejected and fall through cleanly to the next valid priority or `DEFAULT_QUOTA_USER_AGENT`. `QuotaClient.__init__()` MUST store `self.user_agent = resolve_quota_user_agent(user_agent)` and `QuotaClient.fetch_quota()` MUST transmit `"User-Agent": self.user_agent` on outbound CloudCode HTTP requests. To enforce **Same-Environment Endpoint Affinity**, `QuotaClient.__init__()` MUST default `fallback_quota_endpoint` to `None` (retaining `DEFAULT_FALLBACK_QUOTA_ENDPOINT` as an exported constant for backward compatibility and explicit opt-in) and resolve opt-in fallback via `resolve_fallback_quota_endpoint()`: an explicit non-empty `fallback_quota_endpoint` constructor argument takes priority, an explicit empty/whitespace string `""` suppresses environment fallback, and `None` consults the `AGY_FALLBACK_CLOUD_CODE_ENDPOINT` environment variable; when the resolved fallback URL equals `self.quota_endpoint`, `self.fallback_quota_endpoint` MUST normalize to `None`. When `self.fallback_quota_endpoint` is `None`, `QuotaClient.fetch_quota()` MUST NOT cross-fallback to `cloudcode-pa.googleapis.com` upon primary endpoint timeout, `URLError`, or HTTP `5xx` errors, failing honestly after a single attempt so callers fall back to `last_known_quota.json` without synthetic `100%` production cache poisoning.
+
+#### Scenario: [UA-AFFINITY-001] Default User-Agent `antigravity/hub/2.24.0` transmitted with zero subprocess overhead
+- GIVEN `AGY_QUOTA_USER_AGENT` is unset in the process environment
+- AND `QuotaClient` is instantiated with default parameters (`QuotaClient(timeout=2.0, cache_dir=tmp_dir)`)
+- WHEN `QuotaClient.fetch_quota("valid-access-token")` executes an HTTP POST to `daily-cloudcode-pa.googleapis.com`
+- THEN the outbound `urllib.request.Request` carries header `"User-Agent": "antigravity/hub/2.24.0"` (and NOT `"Antigravity/2.5.5"`)
+- AND zero `subprocess` calls are invoked during resolution or request construction.
+
+#### Scenario: [UA-AFFINITY-002] `AGY_QUOTA_USER_AGENT` env var and explicit constructor `user_agent` override default header
+- GIVEN Case 1: `AGY_QUOTA_USER_AGENT="  antigravity/cli/1.5.18  "` is set in `os.environ` and `QuotaClient(cache_dir=tmp_dir)` omits `user_agent`
+- AND Case 2: `AGY_QUOTA_USER_AGENT="antigravity/cli/1.5.18"` is set and `QuotaClient(cache_dir=tmp_dir, user_agent="antigravity/hub/2.25.0")` supplies an explicit override
+- WHEN `resolve_quota_user_agent()` and `QuotaClient.fetch_quota("valid-access-token")` execute for both cases
+- THEN Case 1 resolves and transmits `"User-Agent": "antigravity/cli/1.5.18"` on the outbound HTTP POST
+- AND Case 2 gives explicit constructor priority and transmits `"User-Agent": "antigravity/hub/2.25.0"`.
+
+#### Scenario: [UA-AFFINITY-003] Same-Environment Endpoint Affinity disables default cross-environment fallback
+- GIVEN `AGY_FALLBACK_CLOUD_CODE_ENDPOINT` is unset in `os.environ`
+- WHEN `QuotaClient(cache_dir=tmp_dir)` is constructed with default arguments
+- THEN `client.quota_endpoint` resolves to `DEFAULT_QUOTA_ENDPOINT` (`daily-cloudcode-pa.googleapis.com`)
+- AND `client.fallback_quota_endpoint` is strictly `None`
+- AND `DEFAULT_FALLBACK_QUOTA_ENDPOINT` remains defined and exported as `"https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"`.
+
+#### Scenario: [UA-AFFINITY-004] Opt-in fallback enabled via explicit constructor argument or `AGY_FALLBACK_CLOUD_CODE_ENDPOINT`
+- GIVEN Case 1: `QuotaClient(cache_dir=tmp_dir, fallback_quota_endpoint="https://cloudcode-pa.googleapis.com")` is constructed explicitly
+- AND Case 2: `AGY_FALLBACK_CLOUD_CODE_ENDPOINT="https://custom-fallback.example.com"` is set in `os.environ` with `QuotaClient(cache_dir=tmp_dir)`
+- WHEN the primary `daily-cloudcode-pa` endpoint returns HTTP `503` (or raises `TimeoutError`) and the opted-in fallback endpoint returns HTTP `200` with valid Gemini quota
+- THEN `QuotaClient.fetch_quota()` retries against the opted-in fallback URL normalized with `/v1internal:retrieveUserQuotaSummary`
+- AND returns the parsed Gemini quota response cleanly.
+
+#### Scenario: [UA-AFFINITY-005] Public telemetry and formatter symbols maintain 100% re-export parity across package and launcher facades
+- GIVEN `agy_switcher.telemetry`, `agy_switcher.formatters`, `agy_switcher`, and `agy_switch` are imported
+- WHEN callers inspect `__all__` and resolve `DEFAULT_QUOTA_USER_AGENT`, `resolve_quota_user_agent`, `resolve_fallback_quota_endpoint`, and `format_relative_age`
+- THEN every symbol is listed in `__all__` of `agy_switcher` and `agy_switch` (and `format_relative_age` is listed in `agy_switcher.formatters.__all__`)
+- AND `getattr(agy_switcher, sym) is getattr(agy_switch, sym)` holds identically for each symbol.
+
+#### Scenario: [UA-AFFINITY-ERR-001] Primary `daily-cloudcode-pa` timeout or HTTP 503 with default affinity fails honestly without synthetic cross-env fallback
+- GIVEN `AGY_FALLBACK_CLOUD_CODE_ENDPOINT` is unset and `QuotaClient(cache_dir=tmp_dir)` uses default **Same-Environment Endpoint Affinity**
+- AND `daily-cloudcode-pa.googleapis.com` raises `TimeoutError` or `urllib.error.HTTPError(503)`
+- WHEN `QuotaClient.fetch_quota("valid-access-token")`, `fetch_account_quota(engine, "work-acc", client=client)`, and `run_quota_pipeline(engine, data, client=client)` execute
+- THEN `urllib.request.urlopen` is called strictly ONCE targeting `daily-cloudcode-pa.googleapis.com` (zero requests sent to `cloudcode-pa.googleapis.com`)
+- AND `fetch_account_quota()` surfaces `error_type == "network"` while `run_quota_pipeline()` falls back to `last_known_quota.json` without synthetic `100%` cache poisoning.
+
+#### Scenario: [UA-AFFINITY-ERR-002] Header-injection (CR/LF), whitespace-only, or non-string `user_agent` falls back safely to default
+- GIVEN `custom_user_agent` or `AGY_QUOTA_USER_AGENT` contains newline header injection (`"antigravity/hub/2.24.0\r\nX-Injected: 1"`), whitespace-only `"   "`, empty `""`, or a non-string scalar (`12345`)
+- WHEN `resolve_quota_user_agent()` evaluates the invalid candidate
+- THEN it rejects the unsafe or empty value without raising an unhandled exception
+- AND falls back deterministically to the next valid source or `DEFAULT_QUOTA_USER_AGENT` (`"antigravity/hub/2.24.0"`).
+
+#### Scenario: [UA-AFFINITY-ERR-003] Opted-in `AGY_FALLBACK_CLOUD_CODE_ENDPOINT` failing alongside primary degrades cleanly to cache fallback
+- GIVEN `AGY_FALLBACK_CLOUD_CODE_ENDPOINT="https://custom-fallback.example.com"` is set in `os.environ`
+- AND the primary `daily-cloudcode-pa` endpoint returns HTTP `503` while the opted-in fallback endpoint raises `TimeoutError` (or HTTP `502`)
+- WHEN `QuotaClient.fetch_quota("valid-access-token")` and `run_quota_pipeline(engine, data, client=client)` execute
+- THEN `urllib.request.urlopen` attempts primary once and opted-in fallback once (total 2 calls) without raising an unhandled exception
+- AND `fetch_quota()` returns `{}` with non-auth `last_error_type` (`"network"` or `"http"`) so `run_quota_pipeline()` falls back cleanly to `last_known_quota.json` without corrupting cached entries.
+
+#### Scenario: [UA-AFFINITY-EDGE-001] Deduplication of identical primary/fallback URLs and empty-string opt-out suppression
+- GIVEN Case 1: `quota_endpoint="https://cloudcode-pa.googleapis.com"` and `fallback_quota_endpoint="https://cloudcode-pa.googleapis.com"`
+- AND Case 2: `AGY_FALLBACK_CLOUD_CODE_ENDPOINT="https://cloudcode-pa.googleapis.com"` is set in `os.environ` while caller constructs `QuotaClient(fallback_quota_endpoint="")`
+- WHEN `QuotaClient` initializes in both cases
+- THEN `client.fallback_quota_endpoint` evaluates to `None` in both Case 1 (identical URL deduplicated) and Case 2 (explicit empty string suppresses env var).
+
+#### Scenario: [UA-AFFINITY-EDGE-002] Explicit opt-in fallback does not retry on HTTP 401 or 403 authentication rejections
+- GIVEN `QuotaClient` is configured with explicit opt-in `fallback_quota_endpoint="https://cloudcode-pa.googleapis.com"`
+- AND the primary endpoint returns HTTP `403 Forbidden` (or HTTP `401` without a `refresh_token`)
+- WHEN `QuotaClient.fetch_quota("revoked-token")` executes
+- THEN `urllib.request.urlopen` is invoked only ONCE against the primary endpoint
+- AND `client.last_error_type` is `"auth"` without falling back to the secondary endpoint.
+
+### Requirement: Explicit Quota Gating Drift Detection in QuotaClient
+When the CloudCode quota endpoint responds with **HTTP 200 OK** and syntactically valid JSON whose `QuotaClient.parse_quota_response()` output is empty (`{}`) — whether because `"Gemini Models"` was omitted from `"groups"` (e.g., only `"Claude and GPT models"` returned), because `"groups"` is an empty list `[]` (anticipating post-deprecation Gemini-only Antigravity updates), because `"Gemini Models"` contains zero parseable quota buckets, or because the JSON root is not a valid quota object — `QuotaClient.fetch_quota()` MUST explicitly classify the response as **Quota Gating Drift** rather than returning a silent empty dict. Specifically, `QuotaClient.fetch_quota()` MUST: (1) set `self.last_error_type = "schema"` (thread-isolated via `threading.local()` and explicitly non-auth / non-network); (2) set descriptive `self.last_error` naming the missing `"Gemini Models"` group, indicating possible `User-Agent` or upstream API gating, and citing the `AGY_QUOTA_USER_AGENT` override; (3) emit a concise actionable warning to `sys.stderr` referencing `AGY_QUOTA_USER_AGENT`; (4) return `{}` immediately without invoking `fallback_quota_endpoint` even when opted in. Public downstream telemetry entrypoints (`fetch_account_quota()`, `probe_account_auth()`, `handle_pre_invocation_hook()`) MUST preserve `error_type == "schema"` as strictly non-auth and non-network so **Quota Gating Drift** never triggers **Failover Audit & Auth Quarantine**, never refreshes tokens unnecessarily, and never misclassifies as a transport failure.
+
+#### Scenario: [DRIFT-DET-001] HTTP 200 JSON omitting `"Gemini Models"` classified as `error_type="schema"` with stderr hint
+- GIVEN `daily-cloudcode-pa.googleapis.com` returns HTTP `200 OK` with JSON `{"groups": [{"displayName": "Claude and GPT models", "buckets": [{"bucketId": "claude-5h", "remainingFraction": 1.0}]}]}`
+- WHEN `QuotaClient.fetch_quota("valid-access-token")` executes
+- THEN `fetch_quota()` returns `{}`
+- AND `client.last_error_type` is strictly `"schema"`
+- AND `client.last_error` mentions missing `"Gemini Models"`, `User-Agent` / API gating, and `AGY_QUOTA_USER_AGENT`
+- AND `sys.stderr` receives a warning message citing `AGY_QUOTA_USER_AGENT`.
+
+#### Scenario: [DRIFT-DET-002] HTTP 200 JSON with empty `"groups": []` classified as `error_type="schema"` with stderr hint
+- GIVEN `daily-cloudcode-pa.googleapis.com` returns HTTP `200 OK` with JSON `{"groups": []}` (simulating post-Claude-deprecation Antigravity `User-Agent` gating)
+- WHEN `QuotaClient.fetch_quota("valid-access-token")` executes
+- THEN `fetch_quota()` returns `{}`
+- AND `client.last_error_type` is strictly `"schema"`
+- AND `client.last_error` and `sys.stderr` clearly report **Quota Gating Drift** with the `AGY_QUOTA_USER_AGENT` remediation hint.
+
+#### Scenario: [DRIFT-DET-003] Public telemetry boundaries surface `error_type="schema"` as non-auth and non-network without quarantine or token refresh
+- GIVEN `daily-cloudcode-pa.googleapis.com` returns HTTP `200 OK` with `{"groups": []}` (**Quota Gating Drift**) for account `"work-acc"`
+- WHEN `fetch_account_quota(engine, "work-acc", client=client)` and `probe_account_auth(engine, "work-acc", client=client)` execute
+- THEN `fetch_account_quota()` returns `("work-acc", {"error": <descriptive_message>, "error_type": "schema"})` without calling `engine.clear_auth_error()` or recording `"work-acc"` in `auth_errors`
+- AND `probe_account_auth()` returns `ok=True, fail_open=True, error_type="schema", refreshed=False` without invoking `refresh_access_token()`
+- AND `handle_pre_invocation_hook()` treats the payload as `schema` drift (neither auth failover nor network-cache Tier 3 rotation).
+
+#### Scenario: [DRIFT-DET-ERR-001] HTTP 200 valid JSON with non-dict root or empty Gemini buckets classified as `error_type="schema"` without crashing
+- GIVEN CloudCode returns HTTP `200 OK` with valid JSON `[]` (non-object root) OR `{"groups": [{"displayName": "Gemini Models", "buckets": []}]}`
+- WHEN `QuotaClient.fetch_quota("valid-access-token")` executes
+- THEN `parse_quota_response()` returns `{}` cleanly without raising `KeyError` or `AttributeError`
+- AND `fetch_quota()` classifies the empty parse as `last_error_type = "schema"` with a descriptive `last_error` and `stderr` warning.
+
+#### Scenario: [DRIFT-DET-ERR-002] Malformed or truncated non-JSON HTTP 200 body retains `error_type="parse"` classification
+- GIVEN CloudCode returns HTTP `200 OK` with truncated non-JSON body `"{broken json"` or HTML error page `"<html>502</html>"`
+- WHEN `QuotaClient.fetch_quota("valid-access-token")` parses the response
+- THEN `json.JSONDecodeError` is caught cleanly
+- AND `client.last_error_type` is `"parse"` (NOT `"schema"`), distinguishing corrupt transport payloads from valid-JSON **Quota Gating Drift**.
+
+#### Scenario: [DRIFT-DET-EDGE-001] Explicit opt-in `fallback_quota_endpoint` is NOT retried when primary returns HTTP 200 `schema` drift
+- GIVEN `QuotaClient` is configured with explicit opt-in `fallback_quota_endpoint="https://cloudcode-pa.googleapis.com"`
+- AND the primary `daily-cloudcode-pa` endpoint returns HTTP `200 OK` with `{"groups": []}`
+- WHEN `QuotaClient.fetch_quota("valid-access-token")` executes
+- THEN `urllib.request.urlopen` is invoked strictly ONCE against the primary endpoint
+- AND `client.last_error_type` is `"schema"` without falling back to `cloudcode-pa.googleapis.com`.
+
+#### Scenario: [DRIFT-DET-EDGE-002] Concurrent `fetch_all_accounts_quota()` threads isolate `schema`, `auth`, and healthy results via `threading.local()`
+- GIVEN a shared `QuotaClient` instance queried concurrently via `fetch_all_accounts_quota(engine, accounts, client=client, max_workers=3)` across three accounts:
+- WHEN all worker threads complete concurrently
+- THEN `"acc-schema"` resolves strictly to `error_type == "schema"`, `"acc-auth"` resolves strictly to `error_type == "auth"`, and `"acc-ok"` resolves to `85%` Gemini quota with zero cross-thread `last_error` / `last_error_type` bleed.
+
+#### Scenario: [DRIFT-DET-EDGE-003] HTTP 401 refresh followed by HTTP 200 `schema` drift preserves `error_type="schema"` and persists refreshed token
+- GIVEN `fetch_account_quota(engine, "work-acc", client=client)` receives HTTP `401` on the initial quota request
+- AND `QuotaClient.refresh_access_token()` succeeds with a new access token, invoking `on_refresh` to persist the refreshed token
+- AND the immediate post-refresh quota request returns HTTP `200 OK` with `{"groups": []}` (**Quota Gating Drift**)
+- WHEN `fetch_account_quota()` completes
+- THEN it returns `("work-acc", {"error": <descriptive_message>, "error_type": "schema"})` (NOT `"auth"` / `"Token refresh rejected"`)
+- AND the refreshed access token remains persisted in `"work-acc/token.json"` without triggering Auth Quarantine.
+
+### Requirement: Transparent Cached Telemetry and Minimal CLI Surface
+Amending ADR-0005 Decision #6, `run_quota_pipeline()` in `scripts/agy_switcher/telemetry.py` and the public terminal formatters in `scripts/agy_switcher/formatters.py` (`format_relative_age`, `format_accounts_listicle`, `format_accounts_table`, with `format_relative_age` exported in `formatters.__all__` and re-exported identically across `scripts/agy_switcher/__init__.py` and `scripts/agy_switch.py`) MUST implement **Transparent Cached Telemetry** while preserving a minimal CLI surface in `scripts/agy_switcher/cli.py`. When live quota fetching fails for an account and `run_quota_pipeline()` falls back to `last_known_quota.json` (standard `"gemini"` dict or legacy flat cache), it MUST copy a valid positive finite **Account-Level Cache Freshness** timestamp `cached_acc.get("cached_at")` onto the in-memory fallback model dict (`gemini["cached_at"] = cached_at`) without mutating the on-disk `last_known_quota.json` schema or the caller's input list. `format_relative_age(cached_at, current_timestamp=None) -> str` MUST convert a valid positive finite UNIX epoch `cached_at` into a concise relative age string matching `format_countdown()` granularity: `"<1m ago"` when `-5 <= delta < 60`, `f"{m}m ago"` when `60 <= delta < 3600`, `f"{h}h {m}m ago"` (or `f"{h}h ago"` when `m == 0`) when `3600 <= delta < 86400`, `f"{d}d {h}h ago"` (or `f"{d}d ago"` when `h == 0`) when `delta >= 86400`, and `""` when `cached_at` is `None`, boolean, non-numeric, non-finite, `<= 0`, or far in the future (`delta < -5`); invalid/non-finite/bool `current_timestamp` falls back safely to `time.time()`. Across both `format_accounts_listicle()` and `format_accounts_table()`, when `cached=True`: (1) if granular `buckets` (`5h` and/or `weekly` / `wk`) are present, render them with their countdowns (`(expired)` when `reset_time <= now`, `(in ...)` when `reset_time > now`) identically to live telemetry; (2) append `(Cached, <age>)` when `format_relative_age()` returns a non-empty age (resolving `cached_at` from `model_data`, falling back to `acc["quota"]` or `acc`), or `(Cached)` when no valid `cached_at` is present; and (3) preserve full backward compatibility by rendering exact `"{quota}% (Cached)"` when both `buckets` and valid `cached_at` are absent. In `scripts/agy_switcher/cli.py`, `build_parser()` MUST retain `--format {table,list}` as the sole listicle toggle on `quota` and `list` without adding a `--list` shorthand flag.
+
+#### Scenario: [CACHED-TEL-001] `run_quota_pipeline()` propagates account-level `cached_at` onto fallback model dict without mutating on-disk schema
+- GIVEN `last_known_quota.json` stores account `"standby-acc"` with `cached_at: 1700000000.0` at the account level and `gemini: {"quota": 18, "reset_time": 1700200000, "buckets": {"5h": {"quota": 100, "reset_time": 1700010000}, "weekly": {"quota": 18, "reset_time": 1700200000}}}`
+- AND live telemetry fetch fails for `"standby-acc"` (network timeout or `schema` drift)
+- WHEN `run_quota_pipeline(engine, data, client=client)` executes
+- THEN the returned `"standby-acc"` entry contains `quota["gemini"]["cached"] == True`, preserves `quota["gemini"]["buckets"]`, and propagates `quota["gemini"]["cached_at"] == 1700000000.0`
+- AND the on-disk `last_known_quota.json` file keeps `cached_at` exclusively at the account level without duplicating it under `gemini`.
+
+#### Scenario: [CACHED-TEL-002] Cached telemetry renders granular `[5h | wk]` buckets, countdowns, and relative cache age across listicle and table
+- GIVEN `current_timestamp = 1700030600.0` (8h 30m after `cached_at = 1700000000.0`)
+- AND account `"work-acc"` has cached Gemini quota `18%` with `buckets={"5h": {"quota": 100, "reset_time": 1700020000}, "weekly": {"quota": 18, "reset_time": 1700221400}}` (`5h` expired, `weekly` resets in `2d 5h`)
+- WHEN `format_accounts_listicle(data, show_quota=True, current_timestamp=current_timestamp)` and `format_accounts_table(data, show_quota=True, current_timestamp=current_timestamp)` render `"work-acc"`
+- THEN both outputs contain `"18% [5h: 100% (expired) | wk: 18% (in 2d 5h)] (Cached, 8h 30m ago)"`.
+
+#### Scenario: [CACHED-TEL-003] `format_relative_age()` formats sub-minute, minute, hour, and day ages matching `format_countdown()` style
+- GIVEN `now = 1700500000.0`
+- WHEN `format_relative_age()` is evaluated for ages `25s`, `900s` (15m), `30600s` (8h 30m), `28800s` (exact 8h), `183600s` (2d 3h), and `172800s` (exact 2d)
+- THEN it returns `"<1m ago"`, `"15m ago"`, `"8h 30m ago"`, `"8h ago"`, `"2d 3h ago"`, and `"2d ago"` respectively.
+
+#### Scenario: [CACHED-TEL-004] Backward-compatible rendering emits exact `"{quota}% (Cached)"` when both `buckets` and `cached_at` are absent
+- GIVEN an accounts payload containing account `"acc-min"` with `quota={"gemini": {"quota": 40, "reset_time": 0, "cached": True}}` (no `buckets` and no `cached_at`)
+- WHEN `format_accounts_listicle(data, show_quota=True)` and `format_accounts_table(data, show_quota=True)` render `"acc-min"`
+- THEN both outputs render strictly `"40% (Cached)"` with no empty brackets or trailing commas.
+
+#### Scenario: [CACHED-TEL-ERR-001] Invalid, negative, zero, boolean, non-finite, or far-future `cached_at` omits relative age safely
+- GIVEN cached account payloads with `cached_at` set to `None`, `0`, `-100`, `True`, `float("nan")`, `float("inf")`, `"not-a-timestamp"`, or `now + 3600` (far future clock skew)
+- WHEN `format_relative_age()`, `format_accounts_listicle()`, and `format_accounts_table()` execute
+- THEN `format_relative_age()` returns `""` without raising an exception
+- AND both `format_accounts_listicle()` and `format_accounts_table()` degrade cleanly to the `(Cached)` suffix without appending broken or negative age strings.
+
+#### Scenario: [CACHED-TEL-ERR-002] Minimal CLI surface preserves `--format list` and rejects `--list` shorthand flag
+- GIVEN the CLI parser constructed by `build_parser()` in `scripts/agy_switcher/cli.py`
+- WHEN callers invoke `agy-switch quota --list` or `agy-switch list --list`
+- THEN `argparse` rejects `--list` as an unrecognized argument with exit code `2`
+- AND `agy-switch quota --format list` and `agy-switch list --quota --format list` parse and execute cleanly.
+
+#### Scenario: [CACHED-TEL-EDGE-001] Partial cached metadata combinations and legacy flat cache render cleanly across listicle and table
+- GIVEN Case 1: cached payload has `buckets={"5h": {"quota": 50, "reset_time": 1700002000}}` and NO `cached_at`
+- AND Case 2: cached payload has `cached_at = now - 900` (15m ago) and empty `buckets={}` (such as legacy flat cache fallback)
+- WHEN `format_accounts_listicle()` and `format_accounts_table()` render both cases at `current_timestamp = 1700010000.0`
+- THEN Case 1 renders `"50% [5h: 50% (expired)] (Cached)"` in both views
+- AND Case 2 renders `"50% (Cached, 15m ago)"` in both views.
+
+#### Scenario: [CACHED-TEL-EDGE-002] Mixed live-and-cached `run_quota_pipeline()` preserves independent per-account `cached_at` without mutating caller inputs
+- GIVEN caller input `data["accounts"]` contains `"acc1"` (live fetch succeeds at `90%`) and `"acc2"` (live fetch fails, historical cache has `quota: 40` and `cached_at: 1700000000.0`)
+- WHEN `run_quota_pipeline(engine, data, client=client)` executes
+- THEN `"acc1"` returns `cached: False` with fresh live quota, `"acc2"` returns `cached: True` with its preserved historical `cached_at: 1700000000.0` (NOT overwritten with `"acc1"`'s newer timestamp)
+- AND the caller's original `data["accounts"]` dicts remain unmutated.
+
+#### Scenario: [CACHED-TEL-EDGE-003] Clock-skew tolerance boundaries, numeric-string timestamps, and `cached_at` fallback hierarchy
+- GIVEN `now = 1700500000.0`
+- WHEN `format_relative_age()` evaluates `now + 5` (`delta = -5s`), `now + 6` (`delta = -6s`), `now - 59` (`delta = 59s`), `now - 60` (`delta = 60s`), numeric string `"1700499100"` (15m ago), and invalid `current_timestamp=True`
+- AND `format_accounts_listicle()` renders a cached account whose `cached_at` is stored on `acc["quota"]["cached_at"]` or `acc["cached_at"]` rather than inside `acc["quota"]["gemini"]`
+- THEN `format_relative_age()` returns `"<1m ago"`, `""`, `"<1m ago"`, `"1m ago"`, `"15m ago"`, and falls back safely to `time.time()` on `current_timestamp=True`
+- AND `format_accounts_listicle()` resolves the fallback `cached_at` cleanly into `(Cached, <age>)`.
