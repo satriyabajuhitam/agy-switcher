@@ -1112,7 +1112,7 @@ class TestFormatAccountsListicle(unittest.TestCase):
         self.assertEqual(lines[2], "Active Account: acc1")
 
     def test_listicle_cached_quota(self):
-        """Cached quota displays '(Cached)' tag without raw bucket confusion."""
+        """[CACHED-TEL-002] Cached quota renders granular [5h | wk] buckets and optional relative age."""
         data = {
             "active": "acc1",
             "accounts": [
@@ -1135,11 +1135,20 @@ class TestFormatAccountsListicle(unittest.TestCase):
                 }
             ],
         }
-        res = format_accounts_listicle(data, show_quota=True)
+        res = format_accounts_listicle(data, show_quota=True, current_timestamp=10000.0)
         lines = res.splitlines()
-        self.assertEqual(lines[0], "• [ ] acc-cached (cached@example.com) — Gemini: 40% (Cached)")
-        self.assertNotIn("5h:", lines[0])
-        self.assertNotIn("wk:", lines[0])
+        self.assertEqual(
+            lines[0],
+            "• [ ] acc-cached (cached@example.com) — Gemini: 40% [5h: 40% (expired) | wk: 80% (expired)] (Cached)",
+        )
+
+        # With cached_at metadata, renders relative age alongside granular buckets
+        data["accounts"][0]["quota"]["gemini"]["cached_at"] = 9100.0
+        res_aged = format_accounts_listicle(data, show_quota=True, current_timestamp=10000.0)
+        self.assertEqual(
+            res_aged.splitlines()[0],
+            "• [ ] acc-cached (cached@example.com) — Gemini: 40% [5h: 40% (expired) | wk: 80% (expired)] (Cached, 15m ago)",
+        )
 
     def test_listicle_error_and_unreachable_accounts(self):
         """Unreachable, missing, or error accounts display 'Error / Unreachable'."""
@@ -1767,6 +1776,35 @@ class TestTokenExpiryAndUnpacking(unittest.TestCase):
             data = json.loads(self.active_token_file.read_text(encoding="utf-8"))
             self.assertEqual(data["token"]["access_token"], "ya29.test_tok")
             self.assertEqual(data["token"]["expiry"], expected_expiry, f"Failed for expires_in={exp_val}")
+
+
+class TestFacadeReexportParity(unittest.TestCase):
+    """[UA-AFFINITY-005] Public telemetry and formatter symbols maintain 100% re-export parity."""
+
+    def test_ua_affinity_and_relative_age_reexport_parity(self):
+        import agy_switch
+        import agy_switcher
+        import agy_switcher.formatters as formatters_mod
+        import agy_switcher.telemetry as telemetry_mod
+
+        expected_sources = {
+            "DEFAULT_QUOTA_USER_AGENT": telemetry_mod,
+            "resolve_quota_user_agent": telemetry_mod,
+            "resolve_fallback_quota_endpoint": telemetry_mod,
+            "format_relative_age": formatters_mod,
+        }
+
+        self.assertIn("format_relative_age", formatters_mod.__all__)
+
+        for sym, origin_mod in expected_sources.items():
+            with self.subTest(symbol=sym):
+                self.assertIn(sym, agy_switcher.__all__)
+                self.assertIn(sym, agy_switch.__all__)
+                origin_obj = getattr(origin_mod, sym)
+                pkg_obj = getattr(agy_switcher, sym)
+                launcher_obj = getattr(agy_switch, sym)
+                self.assertIs(pkg_obj, origin_obj)
+                self.assertIs(pkg_obj, launcher_obj)
 
 
 if __name__ == "__main__":

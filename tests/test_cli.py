@@ -21,6 +21,7 @@ import tests.test_agy_switch  # noqa: F401
 
 from agy_switch import (
     main,
+    build_parser,
     AgySwitchEngine,
     QuotaClient,
     RotationEngine,
@@ -564,12 +565,15 @@ class TestCLI(unittest.TestCase):
             # acc2 must NOT be purged! Preserved historical entry
             self.assertEqual(saved_cache["accounts"]["acc2"]["gemini"]["quota"], 40)
 
-            # Verify CLI display: acc2 shows (Cached)
+            # Verify CLI display: acc2 shows granular buckets + cached age
             output = buf.getvalue()
             self.assertIn("acc1", output)
             self.assertIn("90%", output)
             self.assertIn("acc2", output)
-            self.assertIn("40% (Cached)", output)
+            self.assertRegex(
+                output,
+                r"acc2 \(a2@b\.com\) — Gemini: 40% \[5h: 40% \(expired\)\] \(Cached, \d+d(?: \d+h)? ago\)",
+            )
 
     def test_offline_accounts_with_and_without_cache(self):
         engine = MagicMock(spec=AgySwitchEngine)
@@ -619,8 +623,8 @@ class TestCLI(unittest.TestCase):
             output = buf.getvalue()
             # acc1 online
             self.assertIn("acc1 (a@b.com) — Gemini: 80%", output)
-            # acc2 offline with cache
-            self.assertIn("acc2 (c@d.com) — Gemini: 50% (Cached)", output)
+            # acc2 offline with cache (buckets present, no cached_at)
+            self.assertIn("acc2 (c@d.com) — Gemini: 50% [5h: 50% (expired)] (Cached)", output)
             # acc3 offline without cache
             self.assertIn("acc3 (e@f.com) — Gemini: Error / Unreachable", output)
 
@@ -751,9 +755,15 @@ class TestCLI(unittest.TestCase):
 
             output = buf.getvalue()
             self.assertIn("acc1", output)
-            self.assertIn("70% (Cached)", output)
+            self.assertRegex(
+                output,
+                r"70% \[5h: 70% \(expired\)\] \(Cached, \d+d(?: \d+h)? ago\)",
+            )
             self.assertIn("acc2", output)
-            self.assertIn("30% (Cached)", output)
+            self.assertRegex(
+                output,
+                r"30% \[5h: 30% \(expired\)\] \(Cached, \d+d(?: \d+h)? ago\)",
+            )
 
     def test_legacy_flat_cache_fallback(self):
         engine = MagicMock(spec=AgySwitchEngine)
@@ -3208,6 +3218,127 @@ class TestFormatterDesyncVisibility(unittest.TestCase):
             self.assertEqual(parsed_pr["sync_status"]["drifted_targets"], [])
             self.assertEqual(parsed_pr["pending_reload"]["target_account"], "honey")
             self.assertEqual(parsed_pr["pending_reload"]["ttl_seconds"], 1800)
+
+
+class TestMinimalCLISurfaceAndTransparentCachedCLI(unittest.TestCase):
+    """[CACHED-TEL-ERR-002], [CACHED-TEL-002], [CACHED-TEL-004] CLI surface and cached telemetry integration."""
+
+    def test_minimal_cli_surface_rejects_list_flag_and_preserves_format_list(self):
+        """[CACHED-TEL-ERR-002] Rejects --list with exit code 2 while preserving --format list."""
+        parser = build_parser()
+
+        for bad_argv in (["quota", "--list"], ["list", "--list"], ["list", "--quota", "--list"]):
+            with self.subTest(argv=bad_argv):
+                err_buf = io.StringIO()
+                with patch("sys.stderr", err_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        parser.parse_args(bad_argv)
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("unrecognized arguments: --list", err_buf.getvalue())
+
+        quota_args = parser.parse_args(["quota", "--format", "list"])
+        self.assertEqual(quota_args.command, "quota")
+        self.assertEqual(quota_args.format, "list")
+
+        list_args = parser.parse_args(["list", "--quota", "--format", "list"])
+        self.assertEqual(list_args.command, "list")
+        self.assertTrue(list_args.quota)
+        self.assertEqual(list_args.format, "list")
+
+        # Execute cleanly via main() as well
+        engine = MagicMock(spec=AgySwitchEngine)
+        engine.list_accounts.return_value = {"active": None, "accounts": []}
+        for good_argv in (["quota", "--format", "list"], ["list", "--quota", "--format", "list"]):
+            with self.subTest(execute_argv=good_argv):
+                out_buf = io.StringIO()
+                with patch("sys.stdout", out_buf):
+                    rc = main(good_argv, engine=engine)
+                self.assertEqual(rc, 0)
+                self.assertIn("No accounts registered in vault", out_buf.getvalue())
+
+    def test_cli_quota_and_list_render_transparent_cached_telemetry_with_age(self):
+        """[CACHED-TEL-002] End-to-end CLI quota --format list and list --quota render [5h | wk] + (Cached, <age>)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            engine = AgySwitchEngine(
+                vault_dir=tmp_path / "vault",
+                gemini_dir=tmp_path / ".gemini",
+                legacy_root=tmp_path / ".legacy",
+                proc_dir=tmp_path / "proc",
+            )
+            TestCLISwitchPreflightAuth._register_account(engine, "work-acc", "work@example.com")
+            engine.switch_tokens("work-acc", restart_server=False)
+
+            client = QuotaClient(timeout=1.0, engine=engine)
+            client.save_cache(
+                {
+                    "timestamp": 1700000000.0,
+                    "accounts": {
+                        "work-acc": {
+                            "cached_at": 1700000000.0,
+                            "gemini": {
+                                "quota": 18,
+                                "reset_time": 1700221400,
+                                "buckets": {
+                                    "5h": {"quota": 100, "reset_time": 1700020000},
+                                    "weekly": {"quota": 18, "reset_time": 1700221400},
+                                },
+                            },
+                        }
+                    },
+                },
+                merge=False,
+            )
+
+            with patch.object(QuotaClient, "fetch_quota", side_effect=TimeoutError("Network unreachable")), \
+                 patch("time.time", return_value=1700030600.0):
+                for argv in (["quota", "--format", "list"], ["list", "--quota", "--format", "list"]):
+                    with self.subTest(argv=argv):
+                        buf = io.StringIO()
+                        with patch("sys.stdout", buf):
+                            rc = main(argv, engine=engine)
+                        self.assertEqual(rc, 0)
+                        self.assertIn(
+                            "18% [5h: 100% (expired) | wk: 18% (in 2d 5h)] (Cached, 8h 30m ago)",
+                            buf.getvalue(),
+                        )
+
+    def test_cli_quota_and_list_preserve_minimal_cached_format(self):
+        """[CACHED-TEL-004] CLI preserves exact '{quota}% (Cached)' when buckets and cached_at are absent."""
+        engine = MagicMock(spec=AgySwitchEngine)
+        engine.list_accounts.return_value = {
+            "active": "acc-min",
+            "accounts": [
+                {"name": "acc-min", "is_active": True, "valid": True, "email": "min@example.com"},
+            ],
+        }
+        engine.get_account_tokens.return_value = {"access_token": "tok_min", "refresh_token": "ref_min"}
+        engine.get_active_name.return_value = "acc-min"
+
+        with patch("agy_switch.QuotaClient") as mock_qc_class:
+            mock_qc = mock_qc_class.return_value
+            mock_qc.fetch_quota.side_effect = TimeoutError("Network unreachable")
+            mock_qc.load_cache.return_value = {
+                "accounts": {
+                    "acc-min": {
+                        "gemini": {
+                            "quota": 40,
+                            "reset_time": 0,
+                        }
+                    }
+                }
+            }
+
+            for argv in (["quota", "--format", "list"], ["list", "--quota", "--format", "list"]):
+                with self.subTest(argv=argv):
+                    buf = io.StringIO()
+                    with patch("sys.stdout", buf):
+                        rc = main(argv, engine=engine)
+                    self.assertEqual(rc, 0)
+                    out = buf.getvalue()
+                    self.assertIn("Gemini: 40% (Cached)", out)
+                    self.assertNotIn("5h:", out)
+                    self.assertNotIn("wk:", out)
 
 
 if __name__ == '__main__':
