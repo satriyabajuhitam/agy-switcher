@@ -6,6 +6,7 @@ Pure Python 3.10+ standard library. Zero external dependencies.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 import math
@@ -163,6 +164,27 @@ def _parse_quota_defensive(val: Any) -> int | float:
     return -1
 
 
+def _resolve_current_timestamp(current_timestamp: float | None) -> float:
+    """Returns a valid finite current epoch timestamp, falling back to time.time()."""
+    curr = current_timestamp if current_timestamp is not None else time.time()
+    if isinstance(curr, bool) or not isinstance(curr, (int, float)) or not math.isfinite(curr):
+        return time.time()
+    return float(curr)
+
+
+def _format_duration_compact(delta_seconds: int) -> str:
+    """Formats a duration >= 60s into compact d/h/m units matching countdown granularity."""
+    if delta_seconds < 3600:
+        return f"{delta_seconds // 60}m"
+    if delta_seconds < 86400:
+        h = delta_seconds // 3600
+        m = (delta_seconds % 3600) // 60
+        return f"{h}h {m}m" if m > 0 else f"{h}h"
+    d = delta_seconds // 86400
+    h = (delta_seconds % 86400) // 3600
+    return f"{d}d {h}h" if h > 0 else f"{d}d"
+
+
 def format_countdown(reset_timestamp: int | float | str | None, current_timestamp: float | None = None) -> str:
     """Converts a UNIX epoch reset timestamp into a relative human-readable countdown string.
 
@@ -177,27 +199,33 @@ def format_countdown(reset_timestamp: int | float | str | None, current_timestam
     if math.isinf(ts) or ts <= 0:
         return "-"
 
-    curr = current_timestamp if current_timestamp is not None else time.time()
-    if isinstance(curr, bool) or not isinstance(curr, (int, float)) or not math.isfinite(curr):
-        curr = time.time()
-
+    curr = _resolve_current_timestamp(current_timestamp)
     delta = int(ts - curr)
 
     if delta <= 0:
         return "expired"
+    if delta < 60:
+        return "1m"
+    return _format_duration_compact(delta)
 
-    if delta < 3600:
-        minutes = max(1, delta // 60)
-        return f"{minutes}m"
 
-    if delta < 86400:
-        h = delta // 3600
-        m = (delta % 3600) // 60
-        return f"{h}h {m}m" if m > 0 else f"{h}h"
+def format_relative_age(
+    cached_at: int | float | str | None,
+    current_timestamp: float | None = None,
+) -> str:
+    """Converts a UNIX epoch cache timestamp into a concise relative age string."""
+    ts = _parse_timestamp_defensive(cached_at)
+    if math.isinf(ts) or ts <= 0:
+        return ""
 
-    d = delta // 86400
-    h = (delta % 86400) // 3600
-    return f"{d}d {h}h" if h > 0 else f"{d}d"
+    curr = _resolve_current_timestamp(current_timestamp)
+    delta_raw = curr - ts
+    if delta_raw < -5:
+        return ""
+    if delta_raw < 60:
+        return "<1m ago"
+
+    return f"{_format_duration_compact(int(delta_raw))} ago"
 
 
 def _format_bucket_countdown(reset_ts: Any, current_timestamp: float | None = None) -> str:
@@ -215,6 +243,19 @@ def _normalize_target_model(target_model: str | None) -> str:
     if not isinstance(target_model, str) or not target_model.strip():
         return "gemini"
     return target_model.strip().lower()
+
+
+def _resolve_cached_at(
+    model_data: Mapping[str, object],
+    q_root: Mapping[str, object],
+    acc: Mapping[str, object],
+) -> int | float | str | None:
+    """Resolves cached_at from model_data, falling back to quota root then account."""
+    for source in (model_data, q_root, acc):
+        candidate = source.get("cached_at")
+        if candidate is not None:
+            return candidate if isinstance(candidate, (int, float, str)) else None
+    return None
 
 
 def _format_model_quota_summary(
@@ -251,9 +292,6 @@ def _format_model_quota_summary(
         return "Error / Unreachable"
     quota = int(round(parsed_q))
 
-    if is_cached:
-        return f"{quota}% (Cached)"
-
     raw_buckets = model_data.get("buckets")
     buckets: dict[str, Any] = raw_buckets if isinstance(raw_buckets, dict) else {}
     raw_b_5h = buckets.get("5h")
@@ -277,9 +315,14 @@ def _format_model_quota_summary(
     if b_wk:
         parts.append(_render_bucket("wk", b_wk))
 
-    if parts:
-        return f"{quota}% [{' | '.join(parts)}]"
-    return f"{quota}%"
+    summary = f"{quota}% [{' | '.join(parts)}]" if parts else f"{quota}%"
+    if not is_cached:
+        return summary
+
+    cached_at = _resolve_cached_at(model_data, q_root, acc)
+    age = format_relative_age(cached_at, current_timestamp=current_timestamp)
+    cached_suffix = f"(Cached, {age})" if age else "(Cached)"
+    return f"{summary} {cached_suffix}"
 
 
 def _format_gemini_quota_summary(acc: dict[str, Any], current_timestamp: float | None = None) -> str:
@@ -708,6 +751,7 @@ format_fleet_exhaustion_notice = format_fleet_exhaustion_message
 
 __all__ = [
     "format_countdown",
+    "format_relative_age",
     "format_accounts_listicle",
     "format_accounts_table",
     "format_status_report",

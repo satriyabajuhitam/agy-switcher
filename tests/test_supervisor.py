@@ -34,6 +34,7 @@ from agy_switcher.models import (
 from agy_switcher.supervisor import ProcessSupervisor, is_transcript_record_quiescent
 from agy_switcher.formatters import (
     format_countdown,
+    format_relative_age,
     format_accounts_listicle,
     format_accounts_table,
     format_status_report,
@@ -1648,6 +1649,236 @@ class TestLayer1Formatters(unittest.TestCase):
         self.assertIn("2. [FAIL] Token: Invalid token for 'acc1'", out)
         self.assertIn("Action required: Run 'agy-switch login acc1'", out)
         self.assertIn("Failures     : 1", out)
+
+    def test_cached_tel_002_listicle_and_table_with_buckets_and_age(self):
+        """[CACHED-TEL-002]: Cached telemetry renders granular [5h | wk] buckets, countdowns, and relative age."""
+        curr = 1700030600.0
+        cached_at = 1700000000.0
+        data = {
+            "active": "work-acc",
+            "accounts": [
+                {
+                    "name": "work-acc",
+                    "email": "work@example.com",
+                    "is_active": True,
+                    "valid": True,
+                    "quota": {
+                        "gemini": {
+                            "quota": 18,
+                            "cached": True,
+                            "cached_at": cached_at,
+                            "buckets": {
+                                "5h": {"quota": 100, "reset_time": 1700020000},
+                                "weekly": {"quota": 18, "reset_time": 1700221400},
+                            },
+                        }
+                    },
+                }
+            ],
+        }
+        expected = "18% [5h: 100% (expired) | wk: 18% (in 2d 5h)] (Cached, 8h 30m ago)"
+        listicle = format_accounts_listicle(data, show_quota=True, current_timestamp=curr)
+        table = format_accounts_table(data, show_quota=True, current_timestamp=curr)
+        self.assertIn(expected, listicle)
+        self.assertIn(expected, table)
+
+    def test_cached_tel_003_format_relative_age_intervals(self):
+        """[CACHED-TEL-003]: format_relative_age() formats sub-minute, minute, hour, and day ages and is exported."""
+        import agy_switcher.formatters as formatters_mod
+
+        self.assertIn("format_relative_age", formatters_mod.__all__)
+        now = 1700500000.0
+        cases = [
+            (25, "<1m ago"),
+            (900, "15m ago"),
+            (30600, "8h 30m ago"),
+            (28800, "8h ago"),
+            (183600, "2d 3h ago"),
+            (172800, "2d ago"),
+        ]
+        for age_seconds, expected in cases:
+            with self.subTest(age_seconds=age_seconds):
+                self.assertEqual(
+                    format_relative_age(now - age_seconds, current_timestamp=now),
+                    expected,
+                )
+
+    def test_cached_tel_004_backward_compatible_minimal_cached(self):
+        """[CACHED-TEL-004]: Minimal cached payload lacking buckets and cached_at renders strictly '{quota}% (Cached)'."""
+        data = {
+            "active": "acc-min",
+            "accounts": [
+                {
+                    "name": "acc-min",
+                    "email": "min@example.com",
+                    "is_active": True,
+                    "valid": True,
+                    "quota": {
+                        "gemini": {"quota": 40, "reset_time": 0, "cached": True},
+                    },
+                }
+            ],
+        }
+        listicle = format_accounts_listicle(data, show_quota=True)
+        table = format_accounts_table(data, show_quota=True)
+        self.assertIn("— Gemini: 40% (Cached)", listicle)
+        self.assertIn("40% (Cached)", table)
+        self.assertNotIn("[]", listicle)
+        self.assertNotIn("[]", table)
+        self.assertNotIn("(Cached,", listicle)
+        self.assertNotIn("(Cached,", table)
+
+    def test_cached_tel_err_001_invalid_cached_at_degrades_cleanly(self):
+        """[CACHED-TEL-ERR-001]: Invalid, zero, negative, boolean, non-finite, or far-future cached_at omits age."""
+        now = 1700500000.0
+        invalid_values: list[object] = [
+            None,
+            0,
+            -100,
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "not-a-timestamp",
+            now + 3600,
+        ]
+        for bad_val in invalid_values:
+            with self.subTest(bad_val=bad_val):
+                self.assertEqual(format_relative_age(bad_val, current_timestamp=now), "")  # type: ignore[arg-type]
+                data = {
+                    "active": "acc-err",
+                    "accounts": [
+                        {
+                            "name": "acc-err",
+                            "email": "err@example.com",
+                            "is_active": True,
+                            "valid": True,
+                            "quota": {
+                                "gemini": {
+                                    "quota": 40,
+                                    "cached": True,
+                                    "cached_at": bad_val,
+                                }
+                            },
+                        }
+                    ],
+                }
+                listicle = format_accounts_listicle(data, show_quota=True, current_timestamp=now)
+                table = format_accounts_table(data, show_quota=True, current_timestamp=now)
+                self.assertIn("40% (Cached)", listicle)
+                self.assertIn("40% (Cached)", table)
+                self.assertNotIn("(Cached,", listicle)
+                self.assertNotIn("(Cached,", table)
+
+    def test_cached_tel_edge_001_partial_cached_metadata(self):
+        """[CACHED-TEL-EDGE-001]: Partial metadata combinations render cleanly across listicle and table."""
+        now = 1700010000.0
+        case1 = {
+            "active": "acc1",
+            "accounts": [
+                {
+                    "name": "acc1",
+                    "email": "a1@example.com",
+                    "is_active": True,
+                    "valid": True,
+                    "quota": {
+                        "gemini": {
+                            "quota": 50,
+                            "cached": True,
+                            "buckets": {"5h": {"quota": 50, "reset_time": 1700002000}},
+                        }
+                    },
+                }
+            ],
+        }
+        self.assertIn("50% [5h: 50% (expired)] (Cached)", format_accounts_listicle(case1, show_quota=True, current_timestamp=now))
+        self.assertIn("50% [5h: 50% (expired)] (Cached)", format_accounts_table(case1, show_quota=True, current_timestamp=now))
+
+        case2 = {
+            "active": "acc2",
+            "accounts": [
+                {
+                    "name": "acc2",
+                    "email": "a2@example.com",
+                    "is_active": True,
+                    "valid": True,
+                    "quota": {
+                        "gemini": {
+                            "quota": 50,
+                            "cached": True,
+                            "cached_at": now - 900,
+                            "buckets": {},
+                        }
+                    },
+                }
+            ],
+        }
+        self.assertIn("50% (Cached, 15m ago)", format_accounts_listicle(case2, show_quota=True, current_timestamp=now))
+        self.assertIn("50% (Cached, 15m ago)", format_accounts_table(case2, show_quota=True, current_timestamp=now))
+
+    def test_cached_tel_edge_003_clock_skew_strings_and_fallback_lookup(self):
+        """[CACHED-TEL-EDGE-003]: Clock-skew boundaries, numeric strings, invalid current_timestamp, and fallback lookup."""
+        now = 1700500000.0
+        self.assertEqual(format_relative_age(now + 5, current_timestamp=now), "<1m ago")
+        self.assertEqual(format_relative_age(now + 6, current_timestamp=now), "")
+        self.assertEqual(format_relative_age(now - 59, current_timestamp=now), "<1m ago")
+        self.assertEqual(format_relative_age(now - 60, current_timestamp=now), "1m ago")
+        self.assertEqual(format_relative_age("1700499100", current_timestamp=now), "15m ago")
+
+        with patch("agy_switcher.formatters.time.time", return_value=now):
+            self.assertEqual(
+                format_relative_age(now - 900, current_timestamp=True),  # type: ignore[arg-type]
+                "15m ago",
+            )
+
+        quota_level_fallback = {
+            "active": "acc-q",
+            "accounts": [
+                {
+                    "name": "acc-q",
+                    "email": "q@example.com",
+                    "is_active": True,
+                    "valid": True,
+                    "quota": {
+                        "cached_at": now - 900,
+                        "gemini": {"quota": 50, "cached": True},
+                    },
+                }
+            ],
+        }
+        self.assertIn(
+            "50% (Cached, 15m ago)",
+            format_accounts_listicle(quota_level_fallback, show_quota=True, current_timestamp=now),
+        )
+        self.assertIn(
+            "50% (Cached, 15m ago)",
+            format_accounts_table(quota_level_fallback, show_quota=True, current_timestamp=now),
+        )
+
+        acc_level_fallback = {
+            "active": "acc-a",
+            "accounts": [
+                {
+                    "name": "acc-a",
+                    "email": "a@example.com",
+                    "is_active": True,
+                    "valid": True,
+                    "cached_at": now - 900,
+                    "quota": {
+                        "gemini": {"quota": 50, "cached": True},
+                    },
+                }
+            ],
+        }
+        self.assertIn(
+            "50% (Cached, 15m ago)",
+            format_accounts_listicle(acc_level_fallback, show_quota=True, current_timestamp=now),
+        )
+        self.assertIn(
+            "50% (Cached, 15m ago)",
+            format_accounts_table(acc_level_fallback, show_quota=True, current_timestamp=now),
+        )
 
 
 class TestLayerDAGCompliance(unittest.TestCase):
