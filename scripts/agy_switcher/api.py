@@ -644,6 +644,62 @@ def get_accounts(engine: AgySwitchEngine | None = None) -> list[AccountInfo]:
     return result
 
 
+_VALIDATION_REQUIRED_REASON = "VALIDATION_REQUIRED"
+_VERIFICATION_REMEDIATION = "Run 'agy-switch list --quota' locally to obtain a fresh verification link."
+
+
+def _is_validation_required_reason(value: object) -> bool:
+    return isinstance(value, str) and value.strip() == _VALIDATION_REQUIRED_REASON
+
+
+def _collect_quarantined_verification_required(engine: Any) -> set[str]:
+    """Returns aliases quarantined in failover_state.json with error_reason VALIDATION_REQUIRED.
+
+    Degrades to an empty set when the engine lacks load_failover_state() or state is unreadable.
+    """
+    loader = getattr(engine, "load_failover_state", None)
+    if not callable(loader):
+        return set()
+    try:
+        state = loader()
+        auth_errors = state.get("auth_errors") if isinstance(state, dict) else None
+        if not isinstance(auth_errors, dict):
+            return set()
+        return {
+            alias.strip()
+            for alias, entry in auth_errors.items()
+            if isinstance(alias, str)
+            and alias.strip()
+            and isinstance(entry, dict)
+            and _is_validation_required_reason(entry.get("error_reason"))
+        }
+    except Exception:
+        return set()
+
+
+def _collect_live_verification_required(pipeline_result: object) -> set[str]:
+    """Returns aliases whose live run_quota_pipeline() payload reports VALIDATION_REQUIRED."""
+    names: set[str] = set()
+    if not isinstance(pipeline_result, dict):
+        return names
+    accounts = pipeline_result.get("accounts")
+    if not isinstance(accounts, list):
+        return names
+    for acc in accounts:
+        if not isinstance(acc, dict):
+            continue
+        name = acc.get("name")
+        quota = acc.get("quota")
+        if (
+            isinstance(name, str)
+            and name.strip()
+            and isinstance(quota, dict)
+            and _is_validation_required_reason(quota.get("error_reason"))
+        ):
+            names.add(name.strip())
+    return names
+
+
 def get_fleet_quota_summary(
     model: str = "all",
     engine: AgySwitchEngine | None = None,
@@ -713,13 +769,19 @@ def get_fleet_quota_summary(
     except Exception:
         registered_names = []
 
+    live_verification_required: set[str] = set()
     if refresh:
         try:
             from agy_switcher.telemetry import run_quota_pipeline
             target_m = target_model_key if target_model_key else "gemini"
-            run_quota_pipeline(engine=engine, data=engine.list_accounts(), target_model=target_m)
+            pipeline_result = run_quota_pipeline(engine=engine, data=engine.list_accounts(), target_model=target_m)
+            live_verification_required = _collect_live_verification_required(pipeline_result)
         except Exception:
             pass
+
+    # Read quarantine state after any live refresh so healthy probes that cleared
+    # auth_errors are reflected immediately.
+    verification_required_names = live_verification_required | _collect_quarantined_verification_required(engine)
 
     cache_data: dict[str, Any] = {}
     cache_file = getattr(engine, "cache_file", None)
@@ -881,6 +943,16 @@ def get_fleet_quota_summary(
                     acc_dict["gemini"].pop("claude", None)
 
             fleet_accounts[acc_name] = acc_dict
+
+    # Telegram-safe verification gate: replace any stale/cached quota with non-secret
+    # metadata only (never validation_url, plt= tokens, or Google URLs).
+    for acc_name in all_names:
+        if acc_name in verification_required_names:
+            fleet_accounts[acc_name] = {
+                "status": "verification_required",
+                "error_reason": _VALIDATION_REQUIRED_REASON,
+                "remediation": _VERIFICATION_REMEDIATION,
+            }
 
     return FleetQuotaSummary(
         total_accounts=total_accounts,

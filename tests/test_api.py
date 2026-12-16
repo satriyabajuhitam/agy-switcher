@@ -1710,6 +1710,220 @@ class TestSDKModels(unittest.TestCase):
         self.assertFalse(acc_objs[1].is_active)
         self.assertEqual(acc_objs[1].status, "standby")
 
+class TestFleetSummaryVerifyEphem(unittest.TestCase):
+    """[VERIFY-EPHEM-002/EDGE-001/EDGE-003] Telegram-safe verification_required fleet summary."""
+
+    REMEDIATION = "Run 'agy-switch list --quota' locally to obtain a fresh verification link."
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.base_path = Path(self.temp_dir.name)
+        self.engine = AgySwitchEngine(
+            vault_dir=self.base_path / ".antigravity-vault",
+            gemini_dir=self.base_path / ".gemini",
+            legacy_root=self.base_path / ".agy-cli-manager",
+            proc_dir=self._mk(self.base_path / "proc"),
+        )
+        for alias in ("healthy-acc", "verify-acc"):
+            acc_dir = self.engine.accounts_dir / alias
+            acc_dir.mkdir(parents=True, exist_ok=True)
+            (acc_dir / "token.json").write_text(
+                json.dumps(create_sample_token(f"{alias}@example.com")), encoding="utf-8"
+            )
+        self.engine.set_active_name("healthy-acc")
+        self.cache_ts = 1700000000.0
+        self.engine.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.engine.cache_file.write_text(
+            json.dumps({
+                "timestamp": self.cache_ts,
+                "accounts": {
+                    "healthy-acc": {
+                        "cached_at": self.cache_ts,
+                        "gemini": {"quota": 80, "reset_time": 1700003600},
+                    },
+                    "verify-acc": {
+                        "cached_at": self.cache_ts,
+                        "gemini": {"quota": 55, "reset_time": 1700003600},
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    @staticmethod
+    def _mk(path: Path) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @staticmethod
+    def _validation_403(url: str) -> Exception:
+        import urllib.error
+        from email.message import Message
+
+        body = json.dumps({
+            "error": {
+                "code": 403,
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "VALIDATION_REQUIRED",
+                    "metadata": {
+                        "validation_url": "https://accounts.google.com/signin/continue?plt=SecretPlt99&authuser",
+                    },
+                }],
+            }
+        }).encode("utf-8")
+        return urllib.error.HTTPError(url, 403, "Forbidden", Message(), io.BytesIO(body))
+
+    @staticmethod
+    def _quota_response(pct: int) -> MagicMock:
+        resp = MagicMock()
+        resp.read.return_value = json.dumps({
+            "groups": [{
+                "displayName": "Gemini Models",
+                "buckets": [{
+                    "bucketId": "5h",
+                    "remainingFraction": pct / 100.0,
+                    "resetTime": "2099-10-05T12:00:00Z",
+                }],
+            }]
+        }).encode("utf-8")
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        return resp
+
+    def _fake_urlopen(self, verify_healthy: bool = False, healthy_pct: int = 80, verify_pct: int = 95) -> Any:
+        def fake(req: Any, timeout: Any = None) -> Any:
+            auth = req.get_header("Authorization") or ""
+            if "verify-acc" in auth:
+                if verify_healthy:
+                    return self._quota_response(verify_pct)
+                raise self._validation_403(req.full_url)
+            if "healthy-acc" in auth:
+                return self._quota_response(healthy_pct)
+            raise AssertionError(f"Unexpected Authorization header: {auth}")
+        return fake
+
+    def _assert_verification_required(self, summary: FleetQuotaSummary) -> None:
+        entry = summary.accounts["verify-acc"]
+        self.assertEqual(entry["status"], "verification_required")
+        self.assertEqual(entry["error_reason"], "VALIDATION_REQUIRED")
+        self.assertEqual(entry["remediation"], self.REMEDIATION)
+        dumped = json.dumps(summary.to_dict())
+        for forbidden in ("validation_url", "accounts.google.com", "plt=", "SecretPlt99"):
+            self.assertNotIn(forbidden, dumped)
+        healthy = summary.accounts["healthy-acc"]
+        self.assertNotEqual(healthy.get("status"), "verification_required")
+
+    def test_verify_ephem_002_case1_quarantined_on_disk_refresh_false(self) -> None:
+        """Case 1: quarantined in failover_state.json, refresh=False, for gemini and all."""
+        self.engine.record_auth_error(
+            "verify-acc",
+            error="HTTP Error 403: Forbidden (VALIDATION_REQUIRED)",
+            error_type="auth",
+            error_reason="VALIDATION_REQUIRED",
+        )
+        for model in ("gemini", "all"):
+            with self.subTest(model=model):
+                summary = api.get_fleet_quota_summary(model=model, engine=self.engine, refresh=False)
+                self._assert_verification_required(summary)
+                self.assertEqual(summary.accounts["healthy-acc"]["quota"] if model == "gemini" else
+                                 summary.accounts["healthy-acc"]["gemini"]["quota"], 80)
+
+    def test_verify_ephem_002_case2_live_403_refresh_true(self) -> None:
+        """Case 2: not quarantined on disk, live 403 VALIDATION_REQUIRED with plt=SecretPlt99."""
+        for model in ("gemini", "all"):
+            with self.subTest(model=model):
+                with patch("urllib.request.urlopen", side_effect=self._fake_urlopen()), \
+                        patch("sys.stderr", io.StringIO()):
+                    summary = api.get_fleet_quota_summary(model=model, engine=self.engine, refresh=True)
+                self._assert_verification_required(summary)
+
+    def test_verify_ephem_002_unquarantined_error_without_reason_is_not_flagged(self) -> None:
+        """A generic auth error (no VALIDATION_REQUIRED reason) never becomes verification_required."""
+        self.engine.record_auth_error("verify-acc", error="HTTP Error 401: Unauthorized")
+        summary = api.get_fleet_quota_summary(model="gemini", engine=self.engine)
+        self.assertNotEqual(summary.accounts["verify-acc"].get("status"), "verification_required")
+        self.assertEqual(summary.accounts["verify-acc"]["quota"], 55)
+
+    def test_verify_ephem_edge_001_engine_without_load_failover_state(self) -> None:
+        """[VERIFY-EPHEM-EDGE-001] Engine lacking load_failover_state() degrades safely."""
+        class MinimalEngine:
+            def __init__(self, inner: AgySwitchEngine) -> None:
+                self.accounts_dir = inner.accounts_dir
+                self.vault_dir = inner.vault_dir
+                self.cache_file = inner.cache_file
+                self._inner = inner
+
+            def get_active_name(self) -> str | None:
+                return self._inner.get_active_name()
+
+            def list_accounts(self) -> dict[str, object]:
+                return self._inner.list_accounts()
+
+        summary = api.get_fleet_quota_summary(model="gemini", engine=MinimalEngine(self.engine))  # type: ignore[arg-type]
+        self.assertIsInstance(summary, FleetQuotaSummary)
+        self.assertEqual(summary.accounts["healthy-acc"]["quota"], 80)
+
+    def test_verify_ephem_edge_001_load_failover_state_raises_or_malformed(self) -> None:
+        for bad in (RuntimeError("boom"), None):
+            with self.subTest(bad=repr(bad)):
+                mock_load = MagicMock(side_effect=bad) if isinstance(bad, Exception) else MagicMock(return_value=bad)
+                with patch.object(self.engine, "load_failover_state", mock_load):
+                    summary = api.get_fleet_quota_summary(model="gemini", engine=self.engine)
+                self.assertEqual(summary.accounts["healthy-acc"]["quota"], 80)
+                self.assertNotIn("status", summary.accounts["verify-acc"])
+
+    def test_verify_ephem_edge_001_corrupt_failover_state_file(self) -> None:
+        for content in ('{"auth_errors": {"verify-acc": {"error_rea', "", "[1, 2]"):
+            with self.subTest(content=content):
+                self.engine.failover_state_file.write_text(content, encoding="utf-8")
+                summary = api.get_fleet_quota_summary(model="gemini", engine=self.engine)
+                self.assertIsInstance(summary, FleetQuotaSummary)
+                self.assertEqual(summary.accounts["healthy-acc"]["quota"], 80)
+
+    def test_verify_ephem_edge_003_healthy_probe_clears_quarantine(self) -> None:
+        """[VERIFY-EPHEM-EDGE-003] Healthy live probe clears quarantine; summary reports 95%."""
+        self.engine.record_auth_error(
+            "verify-acc", error="HTTP Error 403: Forbidden (VALIDATION_REQUIRED)",
+            error_type="auth", error_reason="VALIDATION_REQUIRED",
+        )
+        self._assert_verification_required(api.get_fleet_quota_summary(model="gemini", engine=self.engine))
+
+        with patch("urllib.request.urlopen", side_effect=self._fake_urlopen(verify_healthy=True)), \
+                patch("sys.stderr", io.StringIO()):
+            from agy_switcher.telemetry import QuotaClient, fetch_account_quota
+            client = QuotaClient(timeout=0.5, engine=self.engine)
+            _, res = fetch_account_quota(self.engine, "verify-acc", client=client)
+        self.assertNotIn("error", res)
+        self.assertNotIn("verify-acc", self.engine.load_failover_state()["auth_errors"])
+        client.save_cache({
+            "timestamp": 1700000100.0,
+            "accounts": {"verify-acc": res},
+        }, merge=True)
+
+        summary = api.get_fleet_quota_summary(model="gemini", engine=self.engine)
+        entry = summary.accounts["verify-acc"]
+        self.assertEqual(entry["quota"], 95)
+        self.assertNotEqual(entry.get("status"), "verification_required")
+        self.assertNotIn("error_reason", entry)
+
+    def test_verify_ephem_edge_003_refresh_pipeline_clears_quarantine(self) -> None:
+        """Refresh via run_quota_pipeline with healthy 200 clears quarantine and reports 95%."""
+        self.engine.record_auth_error(
+            "verify-acc", error="HTTP Error 403: Forbidden (VALIDATION_REQUIRED)",
+            error_type="auth", error_reason="VALIDATION_REQUIRED",
+        )
+        with patch("urllib.request.urlopen", side_effect=self._fake_urlopen(verify_healthy=True)), \
+                patch("sys.stderr", io.StringIO()):
+            summary = api.get_fleet_quota_summary(model="gemini", engine=self.engine, refresh=True)
+        self.assertNotIn("verify-acc", self.engine.load_failover_state()["auth_errors"])
+        self.assertEqual(summary.accounts["verify-acc"]["quota"], 95)
+        self.assertNotEqual(summary.accounts["verify-acc"].get("status"), "verification_required")
+
+
 if __name__ == "__main__":
     unittest.main()
 
