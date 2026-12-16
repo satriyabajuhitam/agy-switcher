@@ -20,14 +20,24 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Literal, Mapping, Protocol, cast
+from typing import Any, Callable, Literal, Mapping, Protocol, Sequence, cast
 import urllib.error
 import urllib.parse
 import urllib.request
 
 from agy_switcher.exceptions import AgySwitchError
-from agy_switcher.models import AuthProbeResult
-from agy_switcher.security import is_safe_account_alias, read_json_dict_safe
+from agy_switcher.models import (
+    ALLOWED_VALIDATION_HOST as ALLOWED_VALIDATION_HOST,
+    AuthProbeResult,
+    VALIDATION_REQUIRED_REASON as VALIDATION_REQUIRED_REASON,
+    is_validation_required_reason,
+)
+from agy_switcher.security import (
+    is_safe_account_alias,
+    normalize_validation_url as normalize_validation_url,
+    read_json_dict_safe,
+    resolve_token_email,
+)
 
 
 def _resolve_symbol(symbol_name: str, fallback_factory: Callable[[], Any]) -> Any:
@@ -67,6 +77,7 @@ QUOTA_SUMMARY_PATH = "/v1internal:retrieveUserQuotaSummary"
 DEFAULT_QUOTA_ENDPOINT = f"{DEFAULT_CLOUDCODE_ENDPOINT}{QUOTA_SUMMARY_PATH}"
 DEFAULT_FALLBACK_QUOTA_ENDPOINT = f"{DEFAULT_FALLBACK_CLOUDCODE_ENDPOINT}{QUOTA_SUMMARY_PATH}"
 DEFAULT_QUOTA_USER_AGENT = "antigravity/hub/2.24.0"
+MAX_HTTP_ERROR_BODY_BYTES: int = 8192
 
 ErrorCategory = Literal["auth", "network", "http", "schema", "parse", "validation", "general"]
 HttpErrorCategory = Literal["auth", "network", "http"]
@@ -503,6 +514,11 @@ def _is_claude_key(key: object) -> bool:
     return "claude" in lowered or "anthropic" in lowered
 
 
+def _is_stripped_cache_key(key: object) -> bool:
+    """Returns True if a cache dict key is a retired Claude key or ephemeral validation_url."""
+    return _is_claude_key(key) or (isinstance(key, str) and key.strip().lower() == "validation_url")
+
+
 @dataclass(slots=True)
 class _StripFrame:
     obj: object
@@ -563,7 +579,7 @@ def _strip_claude_keys_recursive(
             if top.is_dict:
                 if top.pending_dict:
                     k, v = top.pending_dict.pop()
-                    if _is_claude_key(k):
+                    if _is_stripped_cache_key(k):
                         top.modified = True
                         continue
                     if not isinstance(v, (dict, list)):
@@ -672,7 +688,7 @@ def _sanitize_account_entry(
     root_ts: float | None = None,
 ) -> tuple[dict[str, object] | None, bool]:
     """Sanitizes a single account quota entry, stripping legacy Claude keys and errors."""
-    if not isinstance(acc_val, dict) or not acc_val or acc_val.get("error"):
+    if not isinstance(acc_val, dict) or not acc_val or acc_val.get("error") or acc_val.get("error_reason"):
         return None, True
 
     stripped_obj, modified = _strip_claude_keys_recursive(acc_val)
@@ -691,14 +707,14 @@ def _sanitize_account_entry(
                 m_val = {k: v for k, v in m_val.items() if k != "buckets"}
                 entry["gemini"] = m_val
                 modified = True
-        if not isinstance(m_val, dict) or not m_val or m_val.get("error"):
+        if not isinstance(m_val, dict) or not m_val or m_val.get("error") or m_val.get("error_reason"):
             del entry["gemini"]
             modified = True
 
     for k in list(entry.keys()):
         if k not in ("cached_at", "timestamp"):
             v = entry[k]
-            if isinstance(v, dict) and v.get("error"):
+            if isinstance(v, dict) and (v.get("error") or v.get("error_reason")):
                 del entry[k]
                 modified = True
 
@@ -792,7 +808,7 @@ def _sanitize_cache_payload(
             sanitized["accounts"] = clean_accounts
             if acc_mod:
                 modified = True
-        elif _is_claude_key(raw_k):
+        elif _is_stripped_cache_key(raw_k):
             modified = True
         else:
             clean_v, child_mod = _strip_claude_keys_recursive(raw_v)
@@ -806,6 +822,100 @@ def _sanitize_cache_payload(
             sanitized["accounts"] = {}
 
     return sanitized, modified
+
+
+def _read_bounded_http_error_body(
+    exc: urllib.error.HTTPError,
+    max_bytes: int = MAX_HTTP_ERROR_BODY_BYTES,
+) -> bytes:
+    """Reads at most max_bytes from an HTTPError response stream without raising."""
+    read_fn = getattr(exc, "read", None)
+    if not callable(read_fn):
+        return b""
+    try:
+        raw = read_fn(max_bytes)
+    except (OSError, ValueError, AttributeError):
+        return b""
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw[:max_bytes])
+    if isinstance(raw, str):
+        return raw.encode("utf-8", errors="replace")[:max_bytes]
+    return b""
+
+
+def _extract_help_validation_url(details: list[Any]) -> str | None:
+    """Extracts the first allowlisted validation URL from google.rpc.Help links."""
+    for item in details:
+        if not isinstance(item, dict):
+            continue
+        type_val = item.get("@type")
+        if not (isinstance(type_val, str) and type_val.endswith("google.rpc.Help")):
+            continue
+        links = item.get("links")
+        if not isinstance(links, list):
+            continue
+        for link in links:
+            if not isinstance(link, dict):
+                continue
+            raw_link_url = link.get("url")
+            candidate = normalize_validation_url(
+                raw_link_url if isinstance(raw_link_url, str) else None,
+                email=None,
+            )
+            if candidate is not None:
+                return candidate
+    return None
+
+
+def _parse_validation_required_error(raw_body: bytes) -> tuple[str | None, str | None]:
+    """Parses Google RPC ErrorInfo/Help details from an HTTP 403 body for VALIDATION_REQUIRED."""
+    if not raw_body:
+        return None, None
+    try:
+        payload = json.loads(raw_body.decode("utf-8", errors="replace"))
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return None, None
+
+    if not isinstance(payload, dict):
+        return None, None
+    error_obj = payload.get("error")
+    if not isinstance(error_obj, dict):
+        return None, None
+    details = error_obj.get("details")
+    if not isinstance(details, list):
+        return None, None
+
+    matched_error_info: dict[str, Any] | None = None
+    for item in details:
+        if not isinstance(item, dict):
+            continue
+        type_val = item.get("@type")
+        reason_val = item.get("reason")
+        if (
+            isinstance(type_val, str)
+            and type_val.endswith("google.rpc.ErrorInfo")
+            and isinstance(reason_val, str)
+            and reason_val.strip() == VALIDATION_REQUIRED_REASON
+        ):
+            matched_error_info = item
+            break
+
+    if matched_error_info is None:
+        return None, None
+
+    extracted_url: str | None = None
+    metadata = matched_error_info.get("metadata")
+    if isinstance(metadata, dict):
+        raw_url = metadata.get("validation_url")
+        extracted_url = normalize_validation_url(
+            raw_url if isinstance(raw_url, str) else None,
+            email=None,
+        )
+
+    if extracted_url is None:
+        extracted_url = _extract_help_validation_url(details)
+
+    return VALIDATION_REQUIRED_REASON, extracted_url
 
 
 class QuotaClient:
@@ -863,10 +973,28 @@ class QuotaClient:
     def last_error_type(self, val: str | None) -> None:
         self._local.last_error_type = val
 
+    @property
+    def last_error_reason(self) -> str | None:
+        return getattr(self._local, "last_error_reason", None)
+
+    @last_error_reason.setter
+    def last_error_reason(self, val: str | None) -> None:
+        self._local.last_error_reason = val
+
+    @property
+    def last_validation_url(self) -> str | None:
+        return getattr(self._local, "last_validation_url", None)
+
+    @last_validation_url.setter
+    def last_validation_url(self, val: str | None) -> None:
+        self._local.last_validation_url = val
+
     def refresh_access_token(self, refresh_token: str) -> dict[str, Any] | None:
         """Refreshes the OAuth access token."""
         self.last_error = None
         self.last_error_type = None
+        self.last_error_reason = None
+        self.last_validation_url = None
         if not refresh_token or not isinstance(refresh_token, str) or not refresh_token.strip():
             self.last_error = "Missing refresh token"
             self.last_error_type = "auth"
@@ -1112,6 +1240,8 @@ class QuotaClient:
 
         self.last_error = None
         self.last_error_type = None
+        self.last_error_reason = None
+        self.last_validation_url = None
 
         if not access_token:
             return {}
@@ -1135,10 +1265,15 @@ class QuotaClient:
                     return {}
                 return parsed
             except urllib.error.HTTPError as e:
+                raw_error_body = b""
                 try:
-                    e.close()
-                except Exception:
-                    pass
+                    if e.code == 403:
+                        raw_error_body = _read_bounded_http_error_body(e, MAX_HTTP_ERROR_BODY_BYTES)
+                finally:
+                    try:
+                        e.close()
+                    except Exception:
+                        pass
                 if e.code == 401 and refresh_token:
                     new_token_data = self.refresh_access_token(refresh_token)
                     if new_token_data:
@@ -1155,6 +1290,15 @@ class QuotaClient:
                     print(f"[QuotaClient] HTTP Error {e.code}: {e.reason}", file=sys.stderr)
                     return {}
                 elif e.code in (401, 403):
+                    if e.code == 403:
+                        error_reason, validation_url = _parse_validation_required_error(raw_error_body)
+                        if error_reason == VALIDATION_REQUIRED_REASON:
+                            self.last_error = f"HTTP Error {e.code}: {e.reason} ({VALIDATION_REQUIRED_REASON})"
+                            self.last_error_type = "auth"
+                            self.last_error_reason = VALIDATION_REQUIRED_REASON
+                            self.last_validation_url = validation_url
+                            print(f"[QuotaClient] {self.last_error}", file=sys.stderr)
+                            return {}
                     self.last_error = f"HTTP Error {e.code}: {e.reason}"
                     self.last_error_type = "auth"
                     print(f"[QuotaClient] HTTP Error {e.code}: {e.reason}", file=sys.stderr)
@@ -1495,8 +1639,11 @@ def _classify_probe_failure(client: Any, exc: Exception | None = None) -> tuple[
 
     raw_err = getattr(client, "last_error", None)
     err_msg = raw_err if isinstance(raw_err, str) and raw_err else "Fetch failed"
+    raw_reason = getattr(client, "last_error_reason", None)
     clean_type = _normalize_error_type(getattr(client, "last_error_type", None))
-    if clean_type == "http":
+    if is_validation_required_reason(raw_reason):
+        err_type = "auth"
+    elif clean_type == "http":
         err_type = _classify_http_error_message(err_msg)
     elif clean_type:
         err_type = clean_type
@@ -1624,6 +1771,53 @@ def _build_fail_open_probe_verdict(
     }
 
 
+def _is_validation_required_client(client: object) -> bool:
+    """Returns True when client's thread-local last_error_reason is VALIDATION_REQUIRED."""
+    return is_validation_required_reason(getattr(client, "last_error_reason", None))
+
+
+def _resolve_normalized_validation_url(
+    engine: object,
+    account: Mapping[str, object] | str,
+    acc_name: str,
+    raw_url: object,
+) -> str | None:
+    """Resolves Token Identity email and normalizes a raw validation URL if allowlisted."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    acc_email = _resolve_account_email_for_validation(engine, account, acc_name)
+    return normalize_validation_url(raw_url, email=acc_email)
+
+
+def _build_validation_required_probe_verdict(
+    engine: object,
+    acc_name: str,
+    client: object,
+    err_msg: str,
+    *,
+    refreshed: bool,
+) -> AuthProbeResult:
+    """Builds a fail-closed AuthProbeResult for HTTP 403 VALIDATION_REQUIRED with ephemeral URL."""
+    verdict: AuthProbeResult = {
+        "ok": False,
+        "account": acc_name,
+        "error": err_msg,
+        "error_type": "auth",
+        "error_reason": VALIDATION_REQUIRED_REASON,
+        "refreshed": refreshed,
+        "fail_open": False,
+    }
+    normalized_url = _resolve_normalized_validation_url(
+        engine,
+        acc_name,
+        acc_name,
+        getattr(client, "last_validation_url", None),
+    )
+    if normalized_url is not None:
+        verdict["validation_url"] = normalized_url
+    return verdict
+
+
 def probe_account_auth(
     engine: AuthProbeEngine,
     account_name: str,
@@ -1681,6 +1875,15 @@ def probe_account_auth(
             stage_label="probe",
         )
 
+    if _is_validation_required_client(client):
+        return _build_validation_required_probe_verdict(
+            engine,
+            acc_name,
+            client,
+            err_msg,
+            refreshed=False,
+        )
+
     if not refresh_token:
         return {
             "ok": False,
@@ -1734,6 +1937,14 @@ def probe_account_auth(
         }
 
     if retry_err_type == "auth":
+        if _is_validation_required_client(client):
+            return _build_validation_required_probe_verdict(
+                engine,
+                acc_name,
+                client,
+                retry_err_msg,
+                refreshed=True,
+            )
         return {
             "ok": False,
             "account": acc_name,
@@ -1752,17 +1963,38 @@ def probe_account_auth(
     )
 
 
+def _resolve_account_email_for_validation(
+    engine: object,
+    account: Mapping[str, object] | str,
+    acc_name: str,
+) -> str | None:
+    """Resolves Token Identity email for validation URL authuser binding without network I/O."""
+    if isinstance(account, Mapping):
+        raw_email = account.get("email")
+        if isinstance(raw_email, str) and raw_email.strip():
+            return raw_email.strip()
+
+    if is_safe_account_alias(acc_name):
+        accounts_dir = getattr(engine, "accounts_dir", None)
+        if isinstance(accounts_dir, (Path, str)):
+            raw_data, _ = read_json_dict_safe(Path(accounts_dir) / acc_name.strip() / "token.json")
+            if raw_data is not None:
+                return resolve_token_email(raw_data)
+    return None
+
+
 def fetch_account_quota(
-    engine: Any,
-    account: dict[str, Any] | str,
+    engine: object,
+    account: Mapping[str, object] | str,
     client: QuotaClient | None = None,
-) -> tuple[str, dict[str, Any]]:
+) -> tuple[str, dict[str, object]]:
     """Fetches quota for a single account from CloudCode API.
 
     Returns a tuple of (account_name, quota_dict).
     """
-    if isinstance(account, dict):
-        acc_name = account.get("name", "")
+    if isinstance(account, Mapping):
+        raw_name = account.get("name", "")
+        acc_name = raw_name if isinstance(raw_name, str) else (str(raw_name) if raw_name is not None else "")
     else:
         acc_name = str(account)
 
@@ -1772,7 +2004,8 @@ def fetch_account_quota(
     if client is None:
         client = _get_quota_client_class()(timeout=2.0, engine=engine)
 
-    tokens = engine.get_account_tokens(acc_name) if hasattr(engine, "get_account_tokens") else None
+    get_tokens = getattr(engine, "get_account_tokens", None)
+    tokens = get_tokens(acc_name) if callable(get_tokens) else None
     if not tokens or not tokens.get("access_token"):
         return acc_name, {"error": "No token", "error_type": "auth"}
 
@@ -1799,20 +2032,32 @@ def fetch_account_quota(
                 clear_auth_error = getattr(engine, "clear_auth_error", None)
                 if callable(clear_auth_error):
                     clear_auth_error(acc_name)
-            return acc_name, quota_res
+            return acc_name, dict(quota_res)
         err_msg, err_type = _classify_probe_failure(client, exc=None)
-        return acc_name, {"error": err_msg, "error_type": err_type}
+        error_payload: dict[str, object] = {"error": err_msg, "error_type": err_type}
+        raw_reason = getattr(client, "last_error_reason", None)
+        if isinstance(raw_reason, str) and raw_reason.strip():
+            error_payload["error_reason"] = raw_reason.strip()
+        targeted_url = _resolve_normalized_validation_url(
+            engine,
+            account,
+            acc_name,
+            getattr(client, "last_validation_url", None),
+        )
+        if targeted_url is not None:
+            error_payload["validation_url"] = targeted_url
+        return acc_name, error_payload
     except Exception as e:
         err_str, err_type = _classify_probe_failure(client, exc=e)
         return acc_name, {"error": err_str, "error_type": err_type}
 
 
 def fetch_all_accounts_quota(
-    engine: Any,
-    accounts: list[dict[str, Any]],
+    engine: object,
+    accounts: Sequence[Mapping[str, object] | str],
     client: QuotaClient | None = None,
     max_workers: int = 5,
-) -> dict[str, dict[str, Any]]:
+) -> dict[str, dict[str, object]]:
     """Concurrently fetches quota for multiple accounts using ThreadPoolExecutor."""
     if client is None:
         client = _get_quota_client_class()(timeout=2.0, engine=engine)
@@ -1826,7 +2071,10 @@ def fetch_all_accounts_quota(
             executor.submit(fetch_one, engine, acc, client)
             for acc in accounts
         ]
-        return dict(f.result() for f in concurrent.futures.as_completed(futures))
+        return cast(
+            dict[str, dict[str, object]],
+            dict(f.result() for f in concurrent.futures.as_completed(futures)),
+        )
 
 
 def sort_accounts_by_quota(
@@ -1897,6 +2145,42 @@ def _build_cached_gemini_fallback(cached_acc: Mapping[str, object]) -> dict[str,
     return gemini_copy
 
 
+def _is_validation_required_payload(payload: object) -> bool:
+    """Returns True when a live telemetry payload carries error_reason == VALIDATION_REQUIRED."""
+    return isinstance(payload, dict) and is_validation_required_reason(payload.get("error_reason"))
+
+
+def _build_validation_required_quota_payload(
+    engine: object,
+    account: dict[str, Any],
+    acc_name: str,
+    live_q: dict[str, Any],
+) -> dict[str, Any]:
+    """Builds live VALIDATION_REQUIRED quota metadata without cached fallback or disk persistence."""
+    raw_err = live_q.get("error")
+    err_msg = (
+        raw_err.strip()
+        if isinstance(raw_err, str) and raw_err.strip()
+        else f"HTTP Error 403: Forbidden ({VALIDATION_REQUIRED_REASON})"
+    )
+    payload: dict[str, Any] = {
+        "gemini": None,
+        "claude": None,
+        "error": err_msg,
+        "error_type": "auth",
+        "error_reason": VALIDATION_REQUIRED_REASON,
+    }
+    normalized_url = _resolve_normalized_validation_url(
+        engine,
+        account,
+        acc_name,
+        live_q.get("validation_url"),
+    )
+    if normalized_url is not None:
+        payload["validation_url"] = normalized_url
+    return payload
+
+
 def run_quota_pipeline(
     engine: Any,
     data: dict[str, Any] | None,
@@ -1931,7 +2215,12 @@ def run_quota_pipeline(
     # 2. Extract valid quotas and merge into cache
     valid_quotas: dict[str, Any] = {}
     for name, q in raw_quotas.items():
-        if isinstance(q, dict) and not q.get("error") and (q.get("gemini")):
+        if (
+            isinstance(q, dict)
+            and not q.get("error")
+            and not _is_validation_required_payload(q)
+            and q.get("gemini")
+        ):
             valid_quotas[name] = q
 
     if valid_quotas:
@@ -1960,13 +2249,23 @@ def run_quota_pipeline(
             else {}
         )
 
+        is_validation_required = _is_validation_required_payload(live_q)
         has_live_models = (
-            isinstance(live_q, dict)
+            not is_validation_required
+            and isinstance(live_q, dict)
             and not live_q.get("error")
-            and (live_q.get("gemini"))
+            and bool(live_q.get("gemini"))
         )
 
-        if has_live_models:
+        if is_validation_required and isinstance(live_q, dict):
+            acc["quota"] = _build_validation_required_quota_payload(
+                engine,
+                acc,
+                acc_name,
+                live_q,
+            )
+        elif has_live_models:
+            assert isinstance(live_q, dict)
             # Live telemetry succeeded: retain valid gemini model keys
             new_quota: dict[str, Any] = {}
             if isinstance(live_q.get("gemini"), dict):

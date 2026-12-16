@@ -4682,6 +4682,291 @@ class TestHookSchemaDriftFailOpen(unittest.TestCase):
             self.assertIn("network error", stderr_text)
 
 
+class TestHookVerifyValidationRequiredFailover(unittest.TestCase):
+    """Tests for Ticket 08: PreInvocation Hook Verification Failover and Ephemeral Audit Isolation."""
+
+    _URL_LEAK_MARKERS = ("validation_url", "accounts.google.com", "plt=")
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.base_path = Path(self.temp_dir.name)
+        self.vault_dir = self.base_path / ".antigravity-vault"
+        self.gemini_dir = self.base_path / ".gemini"
+        self.legacy_root = self.base_path / ".agy-cli-manager"
+        self.proc_dir = self.base_path / "proc"
+        self.proc_dir.mkdir(parents=True, exist_ok=True)
+        self.engine = AgySwitchEngine(
+            vault_dir=self.vault_dir,
+            gemini_dir=self.gemini_dir,
+            legacy_root=self.legacy_root,
+            proc_dir=self.proc_dir,
+        )
+        self.engine.set_auto_switch(True)
+        self.watch_log = self.vault_dir / "watch.log"
+        self.failover_file = self.vault_dir / "cache" / "failover_state.json"
+        self.quota_cache_file = self.vault_dir / "cache" / "last_known_quota.json"
+        self.pending_file = self.vault_dir / "cache" / "pending_reload.json"
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def _register_accounts(self, names: list[str], active: str) -> None:
+        for acc_name in names:
+            acc_dir = self.vault_dir / "accounts" / acc_name
+            acc_dir.mkdir(parents=True, exist_ok=True)
+            (acc_dir / "token.json").write_text(
+                json.dumps({
+                    "token": {
+                        "access_token": f"tok_{acc_name}",
+                        "refresh_token": f"ref_{acc_name}",
+                        "token_type": "Bearer",
+                        "expiry": "2026-10-05T12:00:00Z",
+                    },
+                    "auth_method": "oauth",
+                    "id_token": _make_jwt(f"{acc_name}@example.com"),
+                }),
+                encoding="utf-8",
+            )
+        self.engine.set_active_name(active)
+
+    @staticmethod
+    def _validation_payload(plt: str, error: str | None = None) -> dict:
+        return {
+            "error": error or "HTTP Error 403: Forbidden (VALIDATION_REQUIRED)",
+            "error_type": "auth",
+            "error_reason": "VALIDATION_REQUIRED",
+            "validation_url": f"https://accounts.google.com/signin/continue?plt={plt}&authuser=b%40example.com",
+        }
+
+    def _read_text(self, path: Path) -> str:
+        return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+    def _assert_no_url_leak(self, label: str, text: str, extra: tuple[str, ...] = ()) -> None:
+        for marker in self._URL_LEAK_MARKERS + extra:
+            self.assertNotIn(marker, text, f"{label} leaked {marker!r}")
+
+    def _run_hook(self, active_result, standby_result, now_ts: float, client_cls=None, rotation_cls=None):
+        import io
+        from contextlib import ExitStack
+        from agy_switch import handle_pre_invocation_hook
+
+        out_capture = io.StringIO()
+        err_capture = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, {}, clear=False))
+            os.environ.pop("AGY_VAULT_DIR", None)
+            stack.enter_context(patch("time.time", return_value=now_ts))
+            if client_cls is not None:
+                stack.enter_context(patch("agy_switch.QuotaClient", client_cls))
+            if rotation_cls is not None:
+                stack.enter_context(patch("agy_switch.RotationEngine", rotation_cls))
+            stack.enter_context(patch("agy_switch.fetch_account_quota", return_value=active_result))
+            stack.enter_context(patch("agy_switch.fetch_all_accounts_quota", return_value=standby_result))
+            spy_switch = stack.enter_context(
+                patch.object(self.engine, "switch_tokens", wraps=self.engine.switch_tokens)
+            )
+            stack.enter_context(patch("sys.stdin", io.StringIO(json.dumps({"modelName": "gemini-2.5-pro"}))))
+            stack.enter_context(patch("sys.stdout", out_capture))
+            stack.enter_context(patch("sys.stderr", err_capture))
+            ret = handle_pre_invocation_hook(self.engine)
+        return ret, out_capture.getvalue(), err_capture.getvalue(), spy_switch
+
+    def test_hook_verify_active_validation_required_rotates_and_advises_list_quota(self) -> None:
+        """[HOOK-VERIFY-001] Active VALIDATION_REQUIRED rotates to healthy standby, persists safe error_reason, advises list --quota."""
+        self._register_accounts(["blocked-acc", "honey"], active="blocked-acc")
+
+        ret, stdout_text, stderr_text, spy_switch = self._run_hook(
+            ("blocked-acc", self._validation_payload("HookPlt1")),
+            {"honey": {"gemini": {"quota": 85, "reset_time": 1700005000}}},
+            now_ts=1700001000.0,
+        )
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(self.engine.get_active_name(), "honey")
+        spy_switch.assert_called_once_with("honey", restart_server=False, force=True, clear_failover=False)
+
+        # Deferred Safe-Turn Reload marker enqueued
+        self.assertTrue(self.pending_file.is_file(), "cache/pending_reload.json must be written")
+        pending = json.loads(self._read_text(self.pending_file))
+        self.assertEqual(pending.get("target_account"), "honey")
+
+        # failover_state.json persists safe error_reason without URL
+        failover_text = self._read_text(self.failover_file)
+        failover_data = json.loads(failover_text)
+        self.assertEqual(failover_data["last_failover"]["trigger"], "auth_corruption")
+        self.assertEqual(failover_data["last_failover"]["from_account"], "blocked-acc")
+        self.assertEqual(failover_data["last_failover"]["to_account"], "honey")
+        auth_entry = failover_data["auth_errors"]["blocked-acc"]
+        self.assertEqual(auth_entry["error_reason"], "VALIDATION_REQUIRED")
+        self.assertEqual(auth_entry["error_type"], "auth")
+        self.assertNotIn("validation_url", auth_entry)
+
+        # Ephemeral audit isolation across all persisted sinks
+        log_text = self._read_text(self.watch_log)
+        self.assertIn("trigger: auth_corruption", log_text)
+        self.assertIn("VALIDATION_REQUIRED", log_text)
+        self._assert_no_url_leak("watch.log", log_text, ("HookPlt1",))
+        self._assert_no_url_leak("failover_state.json", failover_text, ("HookPlt1",))
+        quota_text = self._read_text(self.quota_cache_file)
+        self.assertNotIn("blocked-acc", json.loads(quota_text or "{}").get("accounts", {}))
+        self._assert_no_url_leak("last_known_quota.json", quota_text, ("HookPlt1",))
+        self._assert_no_url_leak("stdout", stdout_text, ("HookPlt1",))
+        self._assert_no_url_leak("stderr", stderr_text, ("HookPlt1",))
+
+        # Verification-specific ephemeralMessage
+        msg = json.loads(stdout_text)["injectSteps"][0]["ephemeralMessage"]
+        self.assertIn("Auto-rotated to **honey**", msg)
+        self.assertIn("85% remaining", msg)
+        self.assertIn("**blocked-acc**", msg)
+        self.assertIn("verification", msg.lower())
+        self.assertIn("VALIDATION_REQUIRED", msg)
+        self.assertIn("agy-switch list --quota", msg)
+        self.assertNotIn("agy-switch login", msg)
+
+    def test_hook_verify_validation_required_via_client_reason_and_embedded_url_scrubbed(self) -> None:
+        """[HOOK-VERIFY-001] client.last_error_reason detection and embedded plt= URLs in error text are scrubbed from every sink."""
+        from agy_switch import QuotaClient
+
+        class _ValidationClient(QuotaClient):
+            def __init__(self, timeout: float = 2.0, engine: object = None) -> None:
+                super().__init__(timeout=timeout, engine=engine)
+                self.last_error_reason = "VALIDATION_REQUIRED"
+
+        self._register_accounts(["blocked-acc", "honey"], active="blocked-acc")
+        embedded_err = (
+            "HTTP Error 403: Forbidden see https://accounts.google.com/signin/continue?plt=EmbeddedPlt7 "
+            "and plt=BarePlt8"
+        )
+        ret, stdout_text, stderr_text, spy_switch = self._run_hook(
+            ("blocked-acc", {"error": embedded_err, "error_type": "auth"}),
+            {"honey": {"gemini": {"quota": 80, "reset_time": 1700005000}}},
+            now_ts=1700001500.0,
+            client_cls=_ValidationClient,
+        )
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(self.engine.get_active_name(), "honey")
+        spy_switch.assert_called_once()
+        failover_text = self._read_text(self.failover_file)
+        auth_entry = json.loads(failover_text)["auth_errors"]["blocked-acc"]
+        self.assertEqual(auth_entry["error_reason"], "VALIDATION_REQUIRED")
+
+        extra = ("EmbeddedPlt7", "BarePlt8")
+        self._assert_no_url_leak("watch.log", self._read_text(self.watch_log), extra)
+        self._assert_no_url_leak("failover_state.json", failover_text, extra)
+        self._assert_no_url_leak("last_known_quota.json", self._read_text(self.quota_cache_file), extra)
+        self._assert_no_url_leak("stdout", stdout_text, extra)
+        self._assert_no_url_leak("stderr", stderr_text, extra)
+
+        msg = json.loads(stdout_text)["injectSteps"][0]["ephemeralMessage"]
+        self.assertIn("Auto-rotated to **honey**", msg)
+        self.assertIn("agy-switch list --quota", msg)
+        self.assertNotIn("agy-switch login", msg)
+
+    def test_hook_verify_validation_required_no_healthy_standby_skips_switch_without_leak(self) -> None:
+        """[HOOK-VERIFY-ERR-001] Active VALIDATION_REQUIRED with zero healthy standbys skips switch and never leaks plt= URL."""
+        self._register_accounts(["blocked-acc", "also-broken"], active="blocked-acc")
+
+        ret, stdout_text, stderr_text, spy_switch = self._run_hook(
+            ("blocked-acc", self._validation_payload("LeakGuard9")),
+            {"also-broken": {"error": "HTTP 401 Unauthorized", "error_type": "auth"}},
+            now_ts=1700002000.0,
+        )
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(json.loads(stdout_text), {})
+        spy_switch.assert_not_called()
+        self.assertEqual(self.engine.get_active_name(), "blocked-acc")
+        self.assertFalse(self.pending_file.exists(), "no pending reload without a switch")
+
+        extra = ("LeakGuard9",)
+        self._assert_no_url_leak("watch.log", self._read_text(self.watch_log), extra)
+        self._assert_no_url_leak("failover_state.json", self._read_text(self.failover_file), extra)
+        self._assert_no_url_leak("last_known_quota.json", self._read_text(self.quota_cache_file), extra)
+        self._assert_no_url_leak("stdout", stdout_text, extra)
+        self._assert_no_url_leak("stderr", stderr_text, extra)
+
+    def test_hook_verify_standby_validation_required_evicted_from_tier3_candidates(self) -> None:
+        """[HOOK-VERIFY-EDGE-001] Standby VALIDATION_REQUIRED during Tier 3 is excluded from combined_quotas and evicted from cache."""
+        from agy_switch import QuotaClient, RotationEngine
+
+        now_ts = 1700003000.0
+        self._register_accounts(["low-acc", "verify-standby", "healthy-standby"], active="low-acc")
+        # Pre-seed a fresh, attractive cache entry for verify-standby so a missed eviction would poison rotation.
+        QuotaClient(timeout=2.0, engine=self.engine).save_cache(
+            {"accounts": {"verify-standby": {"gemini": {"quota": 99, "reset_time": 1700005000}, "cached_at": now_ts - 30}}},
+            merge=True,
+        )
+
+        evaluated: list[dict] = []
+
+        class _SpyRotationEngine(RotationEngine):
+            def evaluate(self, quotas, *args, **kwargs):  # type: ignore[override]
+                evaluated.append(dict(quotas))
+                return super().evaluate(quotas, *args, **kwargs)
+
+        ret, stdout_text, stderr_text, spy_switch = self._run_hook(
+            ("low-acc", {"gemini": {"quota": 10, "reset_time": 1700005000}}),
+            {
+                "verify-standby": self._validation_payload("StandbyPlt"),
+                "healthy-standby": {"gemini": {"quota": 90, "reset_time": 1700005000}},
+            },
+            now_ts=now_ts,
+            rotation_cls=_SpyRotationEngine,
+        )
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(self.engine.get_active_name(), "healthy-standby")
+        spy_switch.assert_called_once_with("healthy-standby", restart_server=False, force=True, clear_failover=False)
+        self.assertEqual(len(evaluated), 1)
+        self.assertNotIn("verify-standby", evaluated[0])
+        self.assertIn("healthy-standby", evaluated[0])
+
+        quota_text = self._read_text(self.quota_cache_file)
+        self.assertNotIn("verify-standby", json.loads(quota_text).get("accounts", {}))
+        extra = ("StandbyPlt",)
+        self._assert_no_url_leak("last_known_quota.json", quota_text, extra)
+        self._assert_no_url_leak("watch.log", self._read_text(self.watch_log), extra)
+        self._assert_no_url_leak("failover_state.json", self._read_text(self.failover_file), extra)
+        self._assert_no_url_leak("stdout", stdout_text, extra)
+        self._assert_no_url_leak("stderr", stderr_text, extra)
+
+        msg = json.loads(stdout_text)["injectSteps"][0]["ephemeralMessage"]
+        self.assertIn("Auto-rotated to **healthy-standby**", msg)
+        self.assertNotIn("agy-switch login", msg)
+
+    def test_hook_verify_standby_validation_required_without_error_type_still_evicted(self) -> None:
+        """[HOOK-VERIFY-EDGE-001] A standby payload carrying only error_reason=VALIDATION_REQUIRED is classified as auth and evicted."""
+        from agy_switch import QuotaClient
+
+        now_ts = 1700004000.0
+        self._register_accounts(["low-acc", "verify-standby", "healthy-standby"], active="low-acc")
+        QuotaClient(timeout=2.0, engine=self.engine).save_cache(
+            {"accounts": {"verify-standby": {"gemini": {"quota": 99, "reset_time": 1700005000}, "cached_at": now_ts - 30}}},
+            merge=True,
+        )
+        bare_payload = {
+            "error": "Upstream gate rejected request",
+            "error_reason": "VALIDATION_REQUIRED",
+            "validation_url": "https://accounts.google.com/signin/continue?plt=BareReason3",
+        }
+        ret, stdout_text, _, _ = self._run_hook(
+            ("low-acc", {"gemini": {"quota": 10, "reset_time": 1700005000}}),
+            {
+                "verify-standby": bare_payload,
+                "healthy-standby": {"gemini": {"quota": 90, "reset_time": 1700005000}},
+            },
+            now_ts=now_ts,
+        )
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(self.engine.get_active_name(), "healthy-standby")
+        quota_text = self._read_text(self.quota_cache_file)
+        self.assertNotIn("verify-standby", json.loads(quota_text).get("accounts", {}))
+        self._assert_no_url_leak("last_known_quota.json", quota_text, ("BareReason3",))
+        self._assert_no_url_leak("stdout", stdout_text, ("BareReason3",))
+
+
 if __name__ == "__main__":
     unittest.main()
 

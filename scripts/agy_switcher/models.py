@@ -28,6 +28,13 @@ _CATEGORY_TO_LAYER: dict[str, int] = {
 }
 
 DEFAULT_PENDING_RELOAD_TTL_SECONDS: int = 1800
+VALIDATION_REQUIRED_REASON: str = "VALIDATION_REQUIRED"
+ALLOWED_VALIDATION_HOST: str = "accounts.google.com"
+
+
+def is_validation_required_reason(value: object) -> bool:
+    """Returns True when value matches the canonical VALIDATION_REQUIRED reason token."""
+    return isinstance(value, str) and value.strip() == VALIDATION_REQUIRED_REASON
 
 
 @dataclass
@@ -228,6 +235,7 @@ class AuthErrorEntry(TypedDict, total=False):
     timestamp: float
     error: str
     error_type: str
+    error_reason: str
 
 
 class LastFailoverEntry(TypedDict, total=False):
@@ -268,6 +276,8 @@ class AuthProbeResult(_AuthProbeResultBase, total=False):
 
     error: str
     error_type: str
+    error_reason: str
+    validation_url: str
     quota: dict[str, object]
 
 
@@ -312,6 +322,9 @@ class TokenSyncStatus(_TokenSyncStatusBase, total=False):
 
 __all__ = [
     "DEFAULT_PENDING_RELOAD_TTL_SECONDS",
+    "VALIDATION_REQUIRED_REASON",
+    "ALLOWED_VALIDATION_HOST",
+    "is_validation_required_reason",
     "DiagnosticItem",
     "DiagnosticReport",
     "QuotaStatus",

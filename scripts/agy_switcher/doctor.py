@@ -24,6 +24,8 @@ from agy_switcher.models import (
     DEFAULT_PENDING_RELOAD_TTL_SECONDS,
     DiagnosticItem,
     DiagnosticReport,
+    VALIDATION_REQUIRED_REASON,
+    is_validation_required_reason,
 )
 from agy_switcher.security import (
     _atomic_write_file,
@@ -588,21 +590,26 @@ class DoctorEngine:
             can_fix=False,
         )
 
-    def _load_quarantined_accounts(self) -> set[str]:
-        """Reads quarantined account aliases from cache/failover_state.json['auth_errors'] safely."""
+    def _load_quarantine_state(self) -> tuple[set[str], set[str]]:
+        """Reads quarantined aliases and VALIDATION_REQUIRED subset from cache/failover_state.json once."""
         loaded, _ = read_json_dict_safe(self.cache_dir / "failover_state.json")
         if loaded is None:
-            return set()
+            return set(), set()
 
         raw_auth_errors: object = loaded.get("auth_errors")
         if not isinstance(raw_auth_errors, dict):
-            return set()
+            return set(), set()
 
-        quarantined: set[str] = set()
+        all_quarantined: set[str] = set()
+        verification_quarantined: set[str] = set()
         for alias, detail in raw_auth_errors.items():
-            if isinstance(alias, str) and alias.strip() and isinstance(detail, dict):
-                quarantined.add(alias.strip())
-        return quarantined
+            if not (isinstance(alias, str) and alias.strip() and isinstance(detail, dict)):
+                continue
+            clean_alias = alias.strip()
+            all_quarantined.add(clean_alias)
+            if is_validation_required_reason(detail.get("error_reason")):
+                verification_quarantined.add(clean_alias)
+        return all_quarantined, verification_quarantined
 
     def _check_token_integrity(self) -> DiagnosticItem:
         """Layer 2: Validates OAuth token JSON schema, extracts JWT identity, and detects expired tokens."""
@@ -668,7 +675,7 @@ class DoctorEngine:
                 can_fix=False,
             )
 
-        quarantined_accounts = self._load_quarantined_accounts()
+        quarantined_accounts, verification_accounts = self._load_quarantine_state()
 
         permission_denied_accounts: list[tuple[str, str, str]] = []
         corrupt_accounts: list[tuple[str, str]] = []
@@ -818,6 +825,18 @@ class DoctorEngine:
                 can_fix=False,
             )
 
+        if active_quarantined and active_quarantined in verification_accounts:
+            return DiagnosticItem(
+                category="token_integrity",
+                name="OAuth Token & JWT Identity Integrity",
+                status="FAIL",
+                message=(
+                    f"Active account '{active_quarantined}' is quarantined with {VALIDATION_REQUIRED_REASON}. "
+                    "Run 'agy-switch list --quota' to obtain a fresh verification link."
+                ),
+                can_fix=False,
+            )
+
         if active_quarantined:
             return DiagnosticItem(
                 category="token_integrity",
@@ -841,11 +860,21 @@ class DoctorEngine:
 
         if corrupt_secondary or expired_secondary or missing_identity_accounts or standby_quarantined:
             warn_parts: list[str] = []
-            if standby_quarantined:
-                aliases_str = ", ".join(f"'{alias}'" for alias in standby_quarantined)
-                remediations = ", ".join(f"'agy-switch login {alias}'" for alias in standby_quarantined)
-                noun = "account" if len(standby_quarantined) == 1 else "accounts"
-                verb = "is" if len(standby_quarantined) == 1 else "are"
+            standby_verify = [a for a in standby_quarantined if a in verification_accounts]
+            standby_login = [a for a in standby_quarantined if a not in verification_accounts]
+            if standby_verify:
+                aliases_str = ", ".join(f"'{alias}'" for alias in standby_verify)
+                noun = "account" if len(standby_verify) == 1 else "accounts"
+                verb = "is" if len(standby_verify) == 1 else "are"
+                warn_parts.append(
+                    f"Standby {noun} {aliases_str} {verb} quarantined with {VALIDATION_REQUIRED_REASON}. "
+                    "Run 'agy-switch list --quota' to obtain a fresh verification link"
+                )
+            if standby_login:
+                aliases_str = ", ".join(f"'{alias}'" for alias in standby_login)
+                remediations = ", ".join(f"'agy-switch login {alias}'" for alias in standby_login)
+                noun = "account" if len(standby_login) == 1 else "accounts"
+                verb = "is" if len(standby_login) == 1 else "are"
                 warn_parts.append(
                     f"Standby {noun} {aliases_str} {verb} quarantined due to authentication failure. "
                     f"Re-authenticate with {remediations}"

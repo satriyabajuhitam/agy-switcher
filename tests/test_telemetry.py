@@ -42,6 +42,7 @@ from agy_switcher.telemetry import (
     fetch_account_quota,
     fetch_all_accounts_quota,
     normalize_model_name,
+    probe_account_auth,
     run_quota_pipeline,
     sort_accounts_by_quota,
 )
@@ -1313,6 +1314,644 @@ class TestStandaloneTelemetryHelpers(unittest.TestCase):
         self.assertIn("claude", acc["quota"])
         self.assertIsNone(acc["quota"]["gemini"])
         self.assertIsNone(acc["quota"]["claude"])
+
+
+class TestValidationRequiredAuthGateAndPipeline(unittest.TestCase):
+    """[AUTH-GATE-VERIFY-* / VERIFY-CLI-*] Pre-flight auth probe and quota pipeline VALIDATION_REQUIRED behavior."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.base_path = Path(self.temp_dir.name)
+        self.vault_dir = self.base_path / ".antigravity-vault"
+        self.gemini_dir = self.base_path / ".gemini"
+        self.legacy_root = self.base_path / ".agy-cli-manager"
+        self.proc_dir = self.base_path / "proc"
+        self.vault_dir.mkdir(parents=True, mode=0o700)
+        self.gemini_dir.mkdir(parents=True, mode=0o700)
+        self.legacy_root.mkdir(parents=True, mode=0o700)
+        self.proc_dir.mkdir(parents=True, mode=0o700)
+
+        from agy_switcher.vault import AgySwitchEngine
+
+        self.engine = AgySwitchEngine(
+            vault_dir=self.vault_dir,
+            gemini_dir=self.gemini_dir,
+            legacy_root=self.legacy_root,
+            proc_dir=self.proc_dir,
+        )
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def _write_account_token(
+        self,
+        alias: str,
+        *,
+        email: str | None = None,
+        access_token: str = "ya29.acc_tok",
+        refresh_token: str = "rt-valid",
+        expiry: str = "2026-12-31T00:00:00Z",
+    ) -> Path:
+        acc_dir = self.engine.accounts_dir / alias
+        acc_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        token_path = acc_dir / "token.json"
+        payload: dict[str, object] = {
+            "token": {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "token_type": "Bearer",
+                "expiry": expiry,
+            },
+            "auth_method": "oauth",
+        }
+        if email is not None:
+            payload["id_token_email"] = email
+        token_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return token_path
+
+    @staticmethod
+    def _make_http_error(
+        url: str,
+        code: int,
+        reason: str,
+        body: bytes,
+    ) -> urllib.error.HTTPError:
+        from email.message import Message
+
+        return urllib.error.HTTPError(
+            url,
+            code,
+            reason,
+            Message(),
+            io.BytesIO(body),
+        )
+
+    @staticmethod
+    def _make_validation_403(
+        url: str,
+        validation_url: str | None = None,
+    ) -> urllib.error.HTTPError:
+        metadata: dict[str, str] = {}
+        if validation_url is not None:
+            metadata["validation_url"] = validation_url
+        body = json.dumps(
+            {
+                "error": {
+                    "code": 403,
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                            "reason": "VALIDATION_REQUIRED",
+                            "metadata": metadata,
+                        }
+                    ],
+                }
+            }
+        ).encode("utf-8")
+        return TestValidationRequiredAuthGateAndPipeline._make_http_error(
+            url,
+            403,
+            "Forbidden",
+            body,
+        )
+
+    @staticmethod
+    def _make_json_response(payload: dict[str, object]) -> MagicMock:
+        raw = json.dumps(payload).encode("utf-8")
+        resp = MagicMock()
+        resp.read.return_value = raw
+        resp.__enter__ = MagicMock(return_value=resp)
+        resp.__exit__ = MagicMock(return_value=False)
+        return resp
+
+    def test_auth_gate_verify_001_initial_403_validation_required_skips_refresh_and_returns_targeted_url(self) -> None:
+        """[AUTH-GATE-VERIFY-001] Initial 403 VALIDATION_REQUIRED skips refresh_access_token and returns normalized validation_url."""
+        self._write_account_token(
+            "verify-acc",
+            email="verify@example.com",
+            access_token="ya29.verify_tok",
+            refresh_token="rt-valid",
+        )
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        raw_url = "https://accounts.google.com/signin/continue?plt=GatePlt1&authuser"
+
+        with self.subTest("allowlisted_validation_url"):
+            err_403 = self._make_validation_403(client.quota_endpoint, validation_url=raw_url)
+            with (
+                patch.object(client, "refresh_access_token", wraps=client.refresh_access_token) as spy_refresh,
+                patch("urllib.request.urlopen", side_effect=err_403),
+                patch("sys.stderr", io.StringIO()),
+            ):
+                verdict = probe_account_auth(self.engine, "verify-acc", client=client)
+
+            self.assertEqual(spy_refresh.call_count, 0)
+            self.assertFalse(verdict["ok"])
+            self.assertEqual(verdict["account"], "verify-acc")
+            self.assertIn("VALIDATION_REQUIRED", verdict.get("error", ""))
+            self.assertEqual(verdict.get("error_type"), "auth")
+            self.assertEqual(verdict.get("error_reason"), "VALIDATION_REQUIRED")
+            self.assertFalse(verdict["refreshed"])
+            self.assertFalse(verdict["fail_open"])
+            self.assertEqual(
+                verdict.get("validation_url"),
+                "https://accounts.google.com/signin/continue?plt=GatePlt1&authuser=verify%40example.com",
+            )
+
+        with self.subTest("absent_or_rejected_validation_url_omitted"):
+            for bad_url in (None, "https://evil.example.com/phish"):
+                err_403_bad = self._make_validation_403(client.quota_endpoint, validation_url=bad_url)
+                with (
+                    patch.object(client, "refresh_access_token", wraps=client.refresh_access_token) as spy_refresh,
+                    patch("urllib.request.urlopen", side_effect=err_403_bad),
+                    patch("sys.stderr", io.StringIO()),
+                ):
+                    verdict_bad = probe_account_auth(self.engine, "verify-acc", client=client)
+
+                self.assertEqual(spy_refresh.call_count, 0)
+                self.assertFalse(verdict_bad["ok"])
+                self.assertEqual(verdict_bad.get("error_type"), "auth")
+                self.assertEqual(verdict_bad.get("error_reason"), "VALIDATION_REQUIRED")
+                self.assertFalse(verdict_bad["refreshed"])
+                self.assertFalse(verdict_bad["fail_open"])
+                self.assertNotIn("validation_url", verdict_bad)
+
+    def test_auth_gate_verify_edge_001_post_401_refresh_403_validation_required_persists_token_and_fails_closed(self) -> None:
+        """[AUTH-GATE-VERIFY-EDGE-001] 401 -> 1x refresh -> 403 VALIDATION_REQUIRED persists refreshed token and fails closed."""
+        token_path = self._write_account_token(
+            "stale-verify",
+            email="stale@example.com",
+            access_token="ya29.stale_tok",
+            refresh_token="rt-valid",
+        )
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        err_401 = self._make_http_error(client.quota_endpoint, 401, "Unauthorized", b'{"error":"invalid_token"}')
+        refresh_resp = self._make_json_response({"access_token": "ya29.refreshed_tok", "expires_in": 3600})
+        err_403 = self._make_validation_403(
+            client.quota_endpoint,
+            validation_url="https://accounts.google.com/signin/continue?plt=RetryPlt1&authuser",
+        )
+
+        with (
+            patch.object(client, "refresh_access_token", wraps=client.refresh_access_token) as spy_refresh,
+            patch("urllib.request.urlopen", side_effect=[err_401, refresh_resp, err_403]),
+            patch("sys.stderr", io.StringIO()),
+        ):
+            verdict = probe_account_auth(self.engine, "stale-verify", client=client)
+
+        self.assertEqual(spy_refresh.call_count, 1)
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["account"], "stale-verify")
+        self.assertIn("VALIDATION_REQUIRED", verdict.get("error", ""))
+        self.assertEqual(verdict.get("error_type"), "auth")
+        self.assertEqual(verdict.get("error_reason"), "VALIDATION_REQUIRED")
+        self.assertTrue(verdict["refreshed"])
+        self.assertFalse(verdict["fail_open"])
+        self.assertEqual(
+            verdict.get("validation_url"),
+            "https://accounts.google.com/signin/continue?plt=RetryPlt1&authuser=stale%40example.com",
+        )
+
+        persisted = json.loads(token_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["token"]["access_token"], "ya29.refreshed_tok")
+
+        with self.subTest("post_refresh_absent_or_rejected_url_omitted"):
+            for bad_url in (None, "https://evil.example.com/phish"):
+                err_401_sub = self._make_http_error(
+                    client.quota_endpoint, 401, "Unauthorized", b'{"error":"invalid_token"}'
+                )
+                refresh_resp_sub = self._make_json_response({"access_token": "ya29.refreshed_tok2", "expires_in": 3600})
+                err_403_sub = self._make_validation_403(client.quota_endpoint, validation_url=bad_url)
+                with (
+                    patch.object(client, "refresh_access_token", wraps=client.refresh_access_token) as spy_sub,
+                    patch("urllib.request.urlopen", side_effect=[err_401_sub, refresh_resp_sub, err_403_sub]),
+                    patch("sys.stderr", io.StringIO()),
+                ):
+                    verdict_sub = probe_account_auth(self.engine, "stale-verify", client=client)
+
+                self.assertEqual(spy_sub.call_count, 1)
+                self.assertFalse(verdict_sub["ok"])
+                self.assertEqual(verdict_sub.get("error_type"), "auth")
+                self.assertEqual(verdict_sub.get("error_reason"), "VALIDATION_REQUIRED")
+                self.assertTrue(verdict_sub["refreshed"])
+                self.assertFalse(verdict_sub["fail_open"])
+                self.assertNotIn("validation_url", verdict_sub)
+
+    def test_verify_cli_001_run_quota_pipeline_bypasses_cached_fallback_and_never_persists_url(self) -> None:
+        """[VERIFY-CLI-001] run_quota_pipeline bypasses (Cached) fallback on VALIDATION_REQUIRED and never persists validation_url."""
+        self._write_account_token(
+            "blocked-acc",
+            email="blocked@example.com",
+            access_token="tok-blocked",
+            refresh_token="rt-blocked",
+        )
+        self._write_account_token(
+            "untrusted-acc",
+            email="untrusted@example.com",
+            access_token="tok-untrusted",
+            refresh_token="rt-untrusted",
+        )
+        self._write_account_token(
+            "down-acc",
+            email="down@example.com",
+            access_token="tok-down",
+            refresh_token="rt-down",
+        )
+
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        client.save_cache(
+            {
+                "timestamp": 1700000000.0,
+                "accounts": {
+                    "blocked-acc": {
+                        "cached_at": 1700000000.0,
+                        "gemini": {"quota": 85, "reset_time": 1700200000, "buckets": {}},
+                    },
+                    "untrusted-acc": {
+                        "cached_at": 1700000000.0,
+                        "gemini": {"quota": 75, "reset_time": 1700200000, "buckets": {}},
+                    },
+                    "down-acc": {
+                        "cached_at": 1700000000.0,
+                        "gemini": {"quota": 40, "reset_time": 1700200000, "buckets": {}},
+                    },
+                },
+            },
+            merge=False,
+        )
+
+        def fake_urlopen(req, timeout=None):
+            auth_header = req.get_header("Authorization") or ""
+            if auth_header == "Bearer tok-blocked":
+                raise self._make_validation_403(
+                    req.full_url,
+                    validation_url="https://accounts.google.com/signin/continue?plt=FreshPlt1&authuser",
+                )
+            if auth_header == "Bearer tok-untrusted":
+                raise self._make_validation_403(
+                    req.full_url,
+                    validation_url="https://evil.example.com/phish",
+                )
+            if auth_header == "Bearer tok-down":
+                raise self._make_http_error(req.full_url, 503, "Service Unavailable", b"down")
+            raise AssertionError(f"Unexpected Authorization header: {auth_header}")
+
+        input_data: dict[str, object] = {
+            "active": "down-acc",
+            "accounts": [
+                {"name": "blocked-acc", "email": "blocked@example.com"},
+                {"name": "untrusted-acc", "email": "untrusted@example.com"},
+                {"name": "down-acc", "email": "down@example.com"},
+            ],
+        }
+        input_snapshot = json.loads(json.dumps(input_data))
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen), patch("sys.stderr", io.StringIO()):
+            result = run_quota_pipeline(self.engine, input_data, client=client)
+
+        self.assertEqual(input_data, input_snapshot)
+
+        acc_map = {acc["name"]: acc for acc in result["accounts"]}
+
+        blocked_q = acc_map["blocked-acc"]["quota"]
+        self.assertIsNone(blocked_q["gemini"])
+        self.assertIsNone(blocked_q["claude"])
+        self.assertIn("VALIDATION_REQUIRED", blocked_q["error"])
+        self.assertEqual(blocked_q["error_type"], "auth")
+        self.assertEqual(blocked_q["error_reason"], "VALIDATION_REQUIRED")
+        self.assertEqual(
+            blocked_q.get("validation_url"),
+            "https://accounts.google.com/signin/continue?plt=FreshPlt1&authuser=blocked%40example.com",
+        )
+
+        untrusted_q = acc_map["untrusted-acc"]["quota"]
+        self.assertIsNone(untrusted_q["gemini"])
+        self.assertIsNone(untrusted_q["claude"])
+        self.assertEqual(untrusted_q["error_type"], "auth")
+        self.assertEqual(untrusted_q["error_reason"], "VALIDATION_REQUIRED")
+        self.assertNotIn("validation_url", untrusted_q)
+
+        down_q = acc_map["down-acc"]["quota"]
+        self.assertEqual(down_q["gemini"]["quota"], 40)
+        self.assertTrue(down_q["gemini"]["cached"])
+        self.assertEqual(down_q["gemini"]["cached_at"], 1700000000.0)
+
+        persisted_raw = Path(client.cache_file).read_text(encoding="utf-8")
+        self.assertNotIn("validation_url", persisted_raw)
+        self.assertNotIn("FreshPlt1", persisted_raw)
+
+    def test_verify_cli_edge_001_run_quota_pipeline_sorts_healthy_before_verification_blocked_alphabetically(self) -> None:
+        """[VERIFY-CLI-EDGE-001] run_quota_pipeline sorts healthy accounts first and verification-blocked accounts alphabetically."""
+        self._write_account_token(
+            "verify-b",
+            email="verify-b@example.com",
+            access_token="tok-verify-b",
+            refresh_token="rt-b",
+        )
+        self._write_account_token(
+            "healthy",
+            email="healthy@example.com",
+            access_token="tok-healthy",
+            refresh_token="rt-h",
+        )
+        self._write_account_token(
+            "verify-a",
+            email="verify-a@example.com",
+            access_token="tok-verify-a",
+            refresh_token="rt-a",
+        )
+
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        healthy_payload: dict[str, object] = {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {
+                            "bucketId": "five_hour",
+                            "remainingFraction": 0.8,
+                            "resetTime": "2026-12-01T12:00:00Z",
+                        }
+                    ],
+                }
+            ]
+        }
+
+        def fake_urlopen(req, timeout=None):
+            auth_header = req.get_header("Authorization") or ""
+            if auth_header == "Bearer tok-healthy":
+                return self._make_json_response(healthy_payload)
+            if auth_header == "Bearer tok-verify-a":
+                raise self._make_validation_403(
+                    req.full_url,
+                    validation_url="https://accounts.google.com/signin/continue?plt=A&authuser",
+                )
+            if auth_header == "Bearer tok-verify-b":
+                raise self._make_validation_403(
+                    req.full_url,
+                    validation_url="https://accounts.google.com/signin/continue?plt=B&authuser",
+                )
+            raise AssertionError(f"Unexpected Authorization header: {auth_header}")
+
+        input_data: dict[str, object] = {
+            "active": "verify-b",
+            "accounts": [
+                {"name": "verify-b", "email": "verify-b@example.com"},
+                {"name": "healthy", "email": "healthy@example.com"},
+                {"name": "verify-a", "email": "verify-a@example.com"},
+            ],
+        }
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen), patch("sys.stderr", io.StringIO()):
+            result = run_quota_pipeline(self.engine, input_data, client=client)
+
+        self.assertEqual([a["name"] for a in result["accounts"]], ["healthy", "verify-a", "verify-b"])
+
+        by_name = {a["name"]: a for a in result["accounts"]}
+        self.assertEqual(by_name["healthy"]["quota"]["gemini"]["quota"], 80)
+        self.assertFalse(by_name["healthy"]["quota"]["gemini"]["cached"])
+
+        self.assertEqual(by_name["verify-a"]["quota"]["error_reason"], "VALIDATION_REQUIRED")
+        self.assertEqual(
+            by_name["verify-a"]["quota"]["validation_url"],
+            "https://accounts.google.com/signin/continue?plt=A&authuser=verify-a%40example.com",
+        )
+        self.assertEqual(by_name["verify-b"]["quota"]["error_reason"], "VALIDATION_REQUIRED")
+        self.assertEqual(
+            by_name["verify-b"]["quota"]["validation_url"],
+            "https://accounts.google.com/signin/continue?plt=B&authuser=verify-b%40example.com",
+        )
+
+        persisted_cache = client.load_cache()
+        self.assertIn("healthy", persisted_cache.get("accounts", {}))
+        self.assertNotIn("verify-a", persisted_cache.get("accounts", {}))
+        self.assertNotIn("verify-b", persisted_cache.get("accounts", {}))
+
+    def test_auth_gate_verify_missing_refresh_token_and_jwt_identity(self) -> None:
+        """probe_account_auth preserves VALIDATION_REQUIRED when refresh_token is empty/missing and binds JWT email."""
+        import base64
+
+        header_b64 = base64.urlsafe_b64encode(b'{"alg":"none"}').decode("ascii").rstrip("=")
+        payload_b64 = base64.urlsafe_b64encode(b'{"email":"jwt-verify@example.com"}').decode("ascii").rstrip("=")
+        fake_jwt = f"{header_b64}.{payload_b64}.sig"
+
+        for alias, refresh_tok, id_token in (
+            ("no-rt-empty", "", fake_jwt),
+            ("no-rt-spaces", "   ", None),
+        ):
+            acc_dir = self.engine.accounts_dir / alias
+            acc_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            token_doc: dict[str, object] = {
+                "token": {
+                    "access_token": "ya29.no_rt_tok",
+                    "refresh_token": refresh_tok,
+                    "token_type": "Bearer",
+                    "expiry": "2026-12-31T00:00:00Z",
+                },
+                "auth_method": "oauth",
+            }
+            if id_token is not None:
+                token_doc["id_token"] = id_token
+            (acc_dir / "token.json").write_text(json.dumps(token_doc, indent=2), encoding="utf-8")
+
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        raw_url = "https://accounts.google.com/signin/continue?plt=NoRtPlt1&authuser"
+
+        with self.subTest("empty_refresh_token_with_jwt_email"):
+            err_403 = self._make_validation_403(client.quota_endpoint, validation_url=raw_url)
+            with (
+                patch.object(client, "refresh_access_token", wraps=client.refresh_access_token) as spy_refresh,
+                patch("urllib.request.urlopen", side_effect=err_403),
+                patch("sys.stderr", io.StringIO()),
+            ):
+                verdict = probe_account_auth(self.engine, "no-rt-empty", client=client)
+
+            self.assertEqual(spy_refresh.call_count, 0)
+            self.assertFalse(verdict["ok"])
+            self.assertEqual(verdict.get("error_type"), "auth")
+            self.assertEqual(verdict.get("error_reason"), "VALIDATION_REQUIRED")
+            self.assertFalse(verdict["refreshed"])
+            self.assertFalse(verdict["fail_open"])
+            self.assertEqual(
+                verdict.get("validation_url"),
+                "https://accounts.google.com/signin/continue?plt=NoRtPlt1&authuser=jwt-verify%40example.com",
+            )
+
+        with self.subTest("missing_email_and_rejected_url_with_empty_refresh_token"):
+            err_403_allow = self._make_validation_403(client.quota_endpoint, validation_url=raw_url)
+            with (
+                patch.object(client, "refresh_access_token", wraps=client.refresh_access_token) as spy_refresh,
+                patch("urllib.request.urlopen", side_effect=err_403_allow),
+                patch("sys.stderr", io.StringIO()),
+            ):
+                verdict_no_email = probe_account_auth(self.engine, "no-rt-spaces", client=client)
+            self.assertEqual(spy_refresh.call_count, 0)
+            self.assertEqual(verdict_no_email.get("error_reason"), "VALIDATION_REQUIRED")
+            self.assertEqual(verdict_no_email.get("validation_url"), raw_url)
+
+            err_403_bad = self._make_validation_403(
+                client.quota_endpoint,
+                validation_url="https://evil.example.com/phish",
+            )
+            with (
+                patch.object(client, "refresh_access_token", wraps=client.refresh_access_token) as spy_refresh2,
+                patch("urllib.request.urlopen", side_effect=err_403_bad),
+                patch("sys.stderr", io.StringIO()),
+            ):
+                verdict_bad = probe_account_auth(self.engine, "no-rt-spaces", client=client)
+            self.assertEqual(spy_refresh2.call_count, 0)
+            self.assertEqual(verdict_bad.get("error_reason"), "VALIDATION_REQUIRED")
+            self.assertFalse(verdict_bad["fail_open"])
+            self.assertNotIn("validation_url", verdict_bad)
+
+    def test_verify_cli_mixed_healthy_cache_write_and_untrusted_payloads_omit_validation_url(self) -> None:
+        """run_quota_pipeline keeps cache clean when healthy accounts write cache alongside VALIDATION_REQUIRED and drops unsafe URLs."""
+        self._write_account_token(
+            "healthy-acc",
+            email="healthy@example.com",
+            access_token="tok-healthy",
+            refresh_token="rt-healthy",
+        )
+        self._write_account_token(
+            "blocked-acc",
+            email="blocked@example.com",
+            access_token="tok-blocked",
+            refresh_token="rt-blocked",
+        )
+
+        client = QuotaClient(timeout=0.5, engine=self.engine)
+        client.save_cache(
+            {
+                "timestamp": 1700000000.0,
+                "accounts": {
+                    "blocked-acc": {
+                        "cached_at": 1700000000.0,
+                        "gemini": {"quota": 85, "reset_time": 1700200000, "buckets": {}},
+                    },
+                },
+            },
+            merge=False,
+        )
+
+        healthy_payload: dict[str, object] = {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {
+                            "bucketId": "five_hour",
+                            "remainingFraction": 0.9,
+                            "resetTime": "2026-12-01T12:00:00Z",
+                        }
+                    ],
+                }
+            ]
+        }
+
+        def fake_urlopen(req, timeout=None):
+            auth_header = req.get_header("Authorization") or ""
+            if auth_header == "Bearer tok-healthy":
+                return self._make_json_response(healthy_payload)
+            if auth_header == "Bearer tok-blocked":
+                raise self._make_validation_403(
+                    req.full_url,
+                    validation_url="https://accounts.google.com/signin/continue?plt=MixPlt1&authuser",
+                )
+            raise AssertionError(f"Unexpected Authorization header: {auth_header}")
+
+        input_data: dict[str, object] = {
+            "active": "blocked-acc",
+            "accounts": [
+                {"name": "blocked-acc", "email": "blocked@example.com", "quota": {"gemini": {"quota": 85}}},
+                {"name": "healthy-acc", "email": "healthy@example.com"},
+            ],
+        }
+        input_snapshot = json.loads(json.dumps(input_data))
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen), patch("sys.stderr", io.StringIO()):
+            result = run_quota_pipeline(self.engine, input_data, client=client)
+
+        self.assertEqual(input_data, input_snapshot)
+        by_name = {a["name"]: a for a in result["accounts"]}
+        self.assertEqual(by_name["healthy-acc"]["quota"]["gemini"]["quota"], 90)
+        self.assertEqual(by_name["blocked-acc"]["quota"]["error_reason"], "VALIDATION_REQUIRED")
+        self.assertEqual(
+            by_name["blocked-acc"]["quota"]["validation_url"],
+            "https://accounts.google.com/signin/continue?plt=MixPlt1&authuser=blocked%40example.com",
+        )
+
+        persisted_raw = Path(client.cache_file).read_text(encoding="utf-8")
+        self.assertNotIn("validation_url", persisted_raw)
+        self.assertNotIn("MixPlt1", persisted_raw)
+        self.assertNotIn("VALIDATION_REQUIRED", persisted_raw)
+        persisted = client.load_cache()
+        self.assertIn("healthy-acc", persisted.get("accounts", {}))
+
+        with self.subTest("untrusted_non_string_or_missing_url_in_pipeline"):
+            self._write_account_token(
+                "bad-host",
+                email="a@example.com",
+                access_token="tok-bad-host",
+                refresh_token="rt-bad-host",
+            )
+            self._write_account_token(
+                "non-string",
+                email="b@example.com",
+                access_token="tok-non-string",
+                refresh_token="rt-non-string",
+            )
+            self._write_account_token(
+                "missing-url",
+                email="c@example.com",
+                access_token="tok-missing-url",
+                refresh_token="rt-missing-url",
+            )
+            non_string_body = json.dumps(
+                {
+                    "error": {
+                        "code": 403,
+                        "details": [
+                            {
+                                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                "reason": "VALIDATION_REQUIRED",
+                                "metadata": {"validation_url": 12345},
+                            }
+                        ],
+                    }
+                }
+            ).encode("utf-8")
+
+            def fake_untrusted_urlopen(req, timeout=None):
+                auth_header = req.get_header("Authorization") or ""
+                if auth_header == "Bearer tok-bad-host":
+                    raise self._make_validation_403(
+                        req.full_url,
+                        validation_url="https://evil.example.com/phish",
+                    )
+                if auth_header == "Bearer tok-non-string":
+                    raise self._make_http_error(req.full_url, 403, "Forbidden", non_string_body)
+                if auth_header == "Bearer tok-missing-url":
+                    raise self._make_validation_403(req.full_url, validation_url=None)
+                raise AssertionError(f"Unexpected Authorization header: {auth_header}")
+
+            payload_data = {
+                "accounts": [
+                    {"name": "bad-host", "email": "a@example.com"},
+                    {"name": "non-string", "email": "b@example.com"},
+                    {"name": "missing-url", "email": "c@example.com"},
+                ]
+            }
+            with patch("urllib.request.urlopen", side_effect=fake_untrusted_urlopen), patch(
+                "sys.stderr", io.StringIO()
+            ):
+                out = run_quota_pipeline(self.engine, payload_data, client=client)
+            out_map = {a["name"]: a["quota"] for a in out["accounts"]}
+            for alias in ("bad-host", "non-string", "missing-url"):
+                self.assertIsNone(out_map[alias]["gemini"])
+                self.assertIsNone(out_map[alias]["claude"])
+                self.assertEqual(out_map[alias]["error_type"], "auth")
+                self.assertEqual(out_map[alias]["error_reason"], "VALIDATION_REQUIRED")
+                self.assertNotIn("validation_url", out_map[alias])
+            self.assertIn("VALIDATION_REQUIRED", out_map["missing-url"]["error"])
 
 
 if __name__ == "__main__":

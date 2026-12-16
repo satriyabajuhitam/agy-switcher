@@ -1251,6 +1251,7 @@ class TestCLI(unittest.TestCase):
             with patch("sys.stdout", stdout_confirm), \
                  patch("sys.stderr", stderr_confirm), \
                  patch("builtins.input", return_value="y") as mock_input_yes, \
+                 patch.object(real_engine.supervisor, "get_cloud_code_endpoint", return_value=None), \
                  patch.object(real_engine, "resolve_agy_binary", return_value="/bin/mock_agy") as mock_resolve_yes, \
                  patch("subprocess.Popen", side_effect=make_jetski_popen("ya29.cli_confirm", "cli-confirm@example.com")) as mock_popen_yes:
                 ret_yes = main(["login", "existing-acc"], engine=real_engine)
@@ -1268,6 +1269,7 @@ class TestCLI(unittest.TestCase):
             with patch("sys.stdout", stdout_force), \
                  patch("sys.stderr", stderr_force), \
                  patch("builtins.input") as mock_input_force, \
+                 patch.object(real_engine.supervisor, "get_cloud_code_endpoint", return_value=None), \
                  patch.object(real_engine, "resolve_agy_binary", return_value="/bin/mock_agy") as mock_resolve_force, \
                  patch("subprocess.Popen", side_effect=make_jetski_popen("ya29.cli_force", "cli-force@example.com")) as mock_popen_force:
                 ret_force = main(["login", "existing-acc", "--force"], engine=real_engine)
@@ -3339,6 +3341,519 @@ class TestMinimalCLISurfaceAndTransparentCachedCLI(unittest.TestCase):
                     self.assertIn("Gemini: 40% (Cached)", out)
                     self.assertNotIn("5h:", out)
                     self.assertNotIn("wk:", out)
+
+
+class TestCLIPostLoginVerify(unittest.TestCase):
+    """[TTY-LOGIN-VERIFY-*] End-to-end CLI and engine tests for post-login verification probe."""
+
+    @staticmethod
+    def _make_token_payload(email_addr: str | None, access_token: str = "ya29.post_login") -> dict[str, object]:
+        payload: dict[str, object] = {
+            "token": {
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "refresh_token": f"1//refresh_{access_token}",
+                "expiry": "2026-12-31T23:59:59Z",
+            },
+            "auth_method": "oauth",
+        }
+        if email_addr is not None:
+            jwt_payload = base64.urlsafe_b64encode(
+                json.dumps({"email": email_addr, "sub": "12345"}).encode("utf-8")
+            ).decode("utf-8").rstrip("=")
+            payload["id_token"] = f"header.{jwt_payload}.signature"
+        return payload
+
+    @staticmethod
+    def _make_stub_popen(payload: dict[str, object]):
+        class _StubProc:
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        def _mock_popen(args, **kwargs):
+            temp_home = Path(kwargs["env"]["HOME"])
+            tok = temp_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+            tok.parent.mkdir(parents=True, exist_ok=True)
+            tok.write_text(json.dumps(payload), encoding="utf-8")
+            return _StubProc()
+
+        return _mock_popen
+
+    @staticmethod
+    def _make_http_response(body: bytes):
+        class _Resp:
+            status = 200
+
+            def read(self) -> bytes:
+                return body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> None:
+                return None
+
+        return _Resp()
+
+    @staticmethod
+    def _make_validation_required_http_error(validation_url: str | None) -> urllib.error.HTTPError:
+        metadata: dict[str, object] = {}
+        if validation_url is not None:
+            metadata["validation_url"] = validation_url
+        body = json.dumps({
+            "error": {
+                "code": 403,
+                "message": "Account requires verification.",
+                "status": "PERMISSION_DENIED",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "VALIDATION_REQUIRED",
+                        "domain": "cloudcode-pa.googleapis.com",
+                        "metadata": metadata,
+                    }
+                ],
+            }
+        }).encode("utf-8")
+        return urllib.error.HTTPError(
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+            403,
+            "Forbidden",
+            email.message.Message(),
+            io.BytesIO(body),
+        )
+
+    def test_TtyLoginVerify_001_validation_required(self):
+        """[TTY-LOGIN-VERIFY-001] 403 VALIDATION_REQUIRED keeps Standby token, quarantines safely, prints Targeted URL, and exits 0."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base = Path(tmp_dir)
+            real_engine = AgySwitchEngine(
+                vault_dir=base / ".antigravity-vault",
+                gemini_dir=base / ".gemini",
+                legacy_root=base / ".agy-cli-manager",
+            )
+            active_dir = real_engine.accounts_dir / "active-acc"
+            active_dir.mkdir(parents=True, exist_ok=True)
+            (active_dir / "token.json").write_text('{"active": true}', encoding="utf-8")
+            real_engine.active_file.write_text("active-acc\n", encoding="utf-8")
+
+            payload = self._make_token_payload("fresh@example.com", access_token="ya29.fresh_post_login")
+            err_403 = self._make_validation_required_http_error(
+                "https://accounts.google.com/signin/continue?plt=PostLogin1&authuser"
+            )
+            expected_url = (
+                "https://accounts.google.com/signin/continue?plt=PostLogin1&authuser=fresh%40example.com"
+            )
+
+            observed_init_kwargs: list[dict[str, object]] = []
+            observed_fetch_calls: list[tuple[object, object]] = []
+            login_results: list[dict[str, object]] = []
+            orig_login = real_engine.login_account
+
+            def _wrapped_login(*args, **kwargs):
+                res = orig_login(*args, **kwargs)
+                login_results.append(res)
+                return res
+
+            class _SpyQuotaClient(QuotaClient):
+                def __init__(self, *args, **kwargs):
+                    observed_init_kwargs.append(dict(kwargs))
+                    super().__init__(*args, **kwargs)
+
+                def fetch_quota(self, access_token, refresh_token=None, on_refresh=None):
+                    observed_fetch_calls.append((access_token, refresh_token))
+                    return super().fetch_quota(access_token, refresh_token=refresh_token, on_refresh=on_refresh)
+
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with patch("sys.stdout", stdout_buf), \
+                 patch("sys.stderr", stderr_buf), \
+                 patch.object(real_engine, "resolve_agy_binary", return_value="/bin/mock_agy"), \
+                 patch.object(real_engine, "login_account", side_effect=_wrapped_login), \
+                 patch("subprocess.Popen", side_effect=self._make_stub_popen(payload)), \
+                 patch("agy_switcher.telemetry.QuotaClient", _SpyQuotaClient), \
+                 patch("urllib.request.urlopen", side_effect=[err_403]) as mock_urlopen:
+                ret = main(["login", "fresh-acc"], engine=real_engine)
+
+            self.assertEqual(ret, 0)
+            self.assertEqual(stderr_buf.getvalue(), "")
+            self.assertEqual(mock_urlopen.call_count, 1)
+            self.assertEqual(len(observed_init_kwargs), 1)
+            self.assertEqual(observed_init_kwargs[0].get("timeout"), 2.0)
+            self.assertIs(observed_init_kwargs[0].get("engine"), real_engine)
+            self.assertEqual(observed_fetch_calls, [("ya29.fresh_post_login", None)])
+
+            self.assertEqual(len(login_results), 1)
+            self.assertEqual(
+                login_results[0],
+                {
+                    "name": "fresh-acc",
+                    "email": "fresh@example.com",
+                    "status": "standby",
+                    "verification_required": True,
+                    "validation_url": expected_url,
+                },
+            )
+
+            saved_token = real_engine.accounts_dir / "fresh-acc" / "token.json"
+            self.assertTrue(saved_token.is_file())
+            self.assertEqual(stat.S_IMODE(saved_token.stat().st_mode), 0o600)
+            self.assertEqual(real_engine.get_active_name(), "active-acc")
+
+            failover_raw = real_engine.failover_state_file.read_text(encoding="utf-8")
+            self.assertEqual(stat.S_IMODE(real_engine.failover_state_file.stat().st_mode), 0o600)
+            self.assertNotIn("validation_url", failover_raw)
+            self.assertNotIn("plt=", failover_raw)
+            self.assertNotIn("accounts.google.com", failover_raw)
+            failover_state = json.loads(failover_raw)
+            self.assertEqual(
+                failover_state["auth_errors"]["fresh-acc"]["error_reason"],
+                "VALIDATION_REQUIRED",
+            )
+            self.assertEqual(failover_state["auth_errors"]["fresh-acc"]["error_type"], "auth")
+
+            out = stdout_buf.getvalue()
+            self.assertIn("VALIDATION_REQUIRED", out)
+            self.assertIn(expected_url, out)
+            self.assertNotIn(f"{expected_url}.", out)
+            self.assertIn("fresh@example.com", out)
+            self.assertIn("Incognito", out)
+
+    def test_TtyLoginVerify_002_healthy_clears_quarantine(self):
+        """[TTY-LOGIN-VERIFY-002] HTTP 200 healthy quota clears prior quarantine and prints standard confirmation without warning."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base = Path(tmp_dir)
+            real_engine = AgySwitchEngine(
+                vault_dir=base / ".antigravity-vault",
+                gemini_dir=base / ".gemini",
+                legacy_root=base / ".agy-cli-manager",
+            )
+            acc_dir = real_engine.accounts_dir / "recovered-acc"
+            acc_dir.mkdir(parents=True, exist_ok=True)
+            (acc_dir / "token.json").write_text(
+                json.dumps(self._make_token_payload("recovered@example.com", "ya29.old")),
+                encoding="utf-8",
+            )
+            real_engine.record_auth_error(
+                "recovered-acc",
+                error="HTTP 403 Forbidden (VALIDATION_REQUIRED)",
+                error_type="auth",
+                error_reason="VALIDATION_REQUIRED",
+            )
+            real_engine.record_auth_error(
+                "other-acc",
+                error="HTTP 401 Unauthorized",
+                error_type="auth",
+            )
+
+            new_payload = self._make_token_payload("recovered@example.com", access_token="ya29.recovered_new")
+            healthy_body = json.dumps({
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {"bucketId": "five_hour", "remainingFraction": 0.9, "resetTime": "2026-12-31T23:59:59Z"}
+                        ],
+                    }
+                ]
+            }).encode("utf-8")
+
+            login_results: list[dict[str, object]] = []
+            orig_login = real_engine.login_account
+
+            def _wrapped_login(*args, **kwargs):
+                res = orig_login(*args, **kwargs)
+                login_results.append(res)
+                return res
+
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with patch("sys.stdout", stdout_buf), \
+                 patch("sys.stderr", stderr_buf), \
+                 patch.object(real_engine, "resolve_agy_binary", return_value="/bin/mock_agy"), \
+                 patch.object(real_engine, "login_account", side_effect=_wrapped_login), \
+                 patch("subprocess.Popen", side_effect=self._make_stub_popen(new_payload)), \
+                 patch("urllib.request.urlopen", return_value=self._make_http_response(healthy_body)) as mock_urlopen:
+                ret = main(["login", "recovered-acc", "--force"], engine=real_engine)
+
+            self.assertEqual(ret, 0)
+            self.assertEqual(stderr_buf.getvalue(), "")
+            self.assertEqual(mock_urlopen.call_count, 1)
+            self.assertEqual(
+                login_results[0],
+                {
+                    "name": "recovered-acc",
+                    "email": "recovered@example.com",
+                    "status": "standby",
+                    "verification_required": False,
+                    "validation_url": None,
+                },
+            )
+
+            state = real_engine.load_failover_state()
+            self.assertNotIn("recovered-acc", state["auth_errors"])
+            self.assertIn("other-acc", state["auth_errors"])
+
+            out = stdout_buf.getvalue()
+            self.assertIn("Account 'recovered-acc' (recovered@example.com) successfully logged in", out)
+            self.assertIn("Status: Standby", out)
+            self.assertNotIn("Warning:", out)
+            self.assertNotIn("VALIDATION_REQUIRED", out)
+            self.assertNotIn("Verify at:", out)
+            self.assertNotIn("Incognito", out)
+
+    def test_TtyLoginVerify_Err_001_fail_open_silent(self):
+        """[TTY-LOGIN-VERIFY-ERR-001] TimeoutError, URLError, HTTP 503, schema drift, and HTTP 401 fail open silently with exit 0."""
+        cases: list[tuple[str, object]] = [
+            ("timeout", TimeoutError("Probe timed out")),
+            ("url_error", urllib.error.URLError("Network unreachable")),
+            (
+                "http_503",
+                urllib.error.HTTPError(
+                    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+                    503,
+                    "Service Unavailable",
+                    email.message.Message(),
+                    io.BytesIO(b"Service Unavailable"),
+                ),
+            ),
+            ("schema_drift", self._make_http_response(json.dumps({"groups": []}).encode("utf-8"))),
+            (
+                "http_401",
+                urllib.error.HTTPError(
+                    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+                    401,
+                    "Unauthorized",
+                    email.message.Message(),
+                    io.BytesIO(b"Unauthorized"),
+                ),
+            ),
+        ]
+
+        for label, probe_outcome in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    base = Path(tmp_dir)
+                    real_engine = AgySwitchEngine(
+                        vault_dir=base / ".antigravity-vault",
+                        gemini_dir=base / ".gemini",
+                        legacy_root=base / ".agy-cli-manager",
+                    )
+                    payload = self._make_token_payload("offline@example.com", access_token=f"ya29.{label}")
+                    login_results: list[dict[str, object]] = []
+                    orig_login = real_engine.login_account
+
+                    def _wrapped_login(*args, **kwargs):
+                        res = orig_login(*args, **kwargs)
+                        login_results.append(res)
+                        return res
+
+                    if isinstance(probe_outcome, Exception):
+                        urlopen_patch = patch("urllib.request.urlopen", side_effect=probe_outcome)
+                    else:
+                        urlopen_patch = patch("urllib.request.urlopen", return_value=probe_outcome)
+
+                    stdout_buf = io.StringIO()
+                    stderr_buf = io.StringIO()
+                    with patch("sys.stdout", stdout_buf), \
+                         patch("sys.stderr", stderr_buf), \
+                         patch.object(real_engine, "resolve_agy_binary", return_value="/bin/mock_agy"), \
+                         patch.object(real_engine, "login_account", side_effect=_wrapped_login), \
+                         patch("subprocess.Popen", side_effect=self._make_stub_popen(payload)), \
+                         urlopen_patch:
+                        ret = main(["login", "offline-acc"], engine=real_engine)
+
+                    self.assertEqual(ret, 0)
+                    self.assertEqual(stderr_buf.getvalue(), "")
+                    saved_token = real_engine.accounts_dir / "offline-acc" / "token.json"
+                    self.assertTrue(saved_token.is_file())
+                    self.assertEqual(stat.S_IMODE(saved_token.stat().st_mode), 0o600)
+                    self.assertNotIn("offline-acc", real_engine.load_failover_state()["auth_errors"])
+                    self.assertEqual(
+                        login_results[0],
+                        {
+                            "name": "offline-acc",
+                            "email": "offline@example.com",
+                            "status": "standby",
+                            "verification_required": False,
+                            "validation_url": None,
+                        },
+                    )
+                    out = stdout_buf.getvalue()
+                    self.assertIn("Account 'offline-acc' (offline@example.com) successfully logged in", out)
+                    self.assertNotIn("Warning:", out)
+                    self.assertNotIn("VALIDATION_REQUIRED", out)
+
+    def test_TtyLoginVerify_Edge_001_missing_email_and_url_fallback(self):
+        """[TTY-LOGIN-VERIFY-EDGE-001] email=None emits Incognito advisory with allowlisted URL; absent/untrusted URL advises list --quota."""
+        # Case 1: email=None with allowlisted URL
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base = Path(tmp_dir)
+            real_engine = AgySwitchEngine(
+                vault_dir=base / ".antigravity-vault",
+                gemini_dir=base / ".gemini",
+                legacy_root=base / ".agy-cli-manager",
+            )
+            payload = self._make_token_payload(None, access_token="ya29.nomail")
+            allowlisted_url = "https://accounts.google.com/signin/continue?plt=NoMail1&authuser"
+            err_403 = self._make_validation_required_http_error(allowlisted_url)
+
+            def _route_urlopen(req, timeout=None):
+                if "userinfo" in req.full_url:
+                    return self._make_http_response(b"{}")
+                raise err_403
+
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with patch("sys.stdout", stdout_buf), \
+                 patch("sys.stderr", stderr_buf), \
+                 patch.object(real_engine, "resolve_agy_binary", return_value="/bin/mock_agy"), \
+                 patch("subprocess.Popen", side_effect=self._make_stub_popen(payload)), \
+                 patch("urllib.request.urlopen", side_effect=_route_urlopen):
+                ret = main(["login", "no-mail-acc"], engine=real_engine)
+
+            self.assertEqual(ret, 0)
+            self.assertEqual(stderr_buf.getvalue(), "")
+            out = stdout_buf.getvalue()
+            self.assertIn(allowlisted_url, out)
+            self.assertNotIn(f"{allowlisted_url}.", out)
+            self.assertIn("Incognito/Private Window", out)
+            self.assertIn("VALIDATION_REQUIRED", out)
+            failover_raw = real_engine.failover_state_file.read_text(encoding="utf-8")
+            self.assertNotIn("plt=", failover_raw)
+            self.assertEqual(
+                json.loads(failover_raw)["auth_errors"]["no-mail-acc"]["error_reason"],
+                "VALIDATION_REQUIRED",
+            )
+
+        # Case 2: absent or untrusted validation_url falls back to 'agy-switch list --quota'
+        for label, bad_url in (
+            ("absent", None),
+            ("untrusted", "https://evil.example.com/phish?plt=Evil1"),
+        ):
+            with self.subTest(url_case=label):
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    base = Path(tmp_dir)
+                    real_engine = AgySwitchEngine(
+                        vault_dir=base / ".antigravity-vault",
+                        gemini_dir=base / ".gemini",
+                        legacy_root=base / ".agy-cli-manager",
+                    )
+                    payload = self._make_token_payload("badurl@example.com", access_token=f"ya29.{label}")
+                    err_403 = self._make_validation_required_http_error(bad_url)
+
+                    stdout_buf = io.StringIO()
+                    stderr_buf = io.StringIO()
+                    with patch("sys.stdout", stdout_buf), \
+                         patch("sys.stderr", stderr_buf), \
+                         patch.object(real_engine, "resolve_agy_binary", return_value="/bin/mock_agy"), \
+                         patch("subprocess.Popen", side_effect=self._make_stub_popen(payload)), \
+                         patch("urllib.request.urlopen", side_effect=[err_403]):
+                        ret = main(["login", "bad-url-acc"], engine=real_engine)
+
+                    self.assertEqual(ret, 0)
+                    self.assertEqual(stderr_buf.getvalue(), "")
+                    out = stdout_buf.getvalue()
+                    self.assertIn("VALIDATION_REQUIRED", out)
+                    self.assertIn("agy-switch list --quota", out)
+                    self.assertNotIn("evil.example.com", out)
+                    self.assertNotIn("Evil1", out)
+
+        # Case 3: CLI defense-in-depth rejects spoofed untrusted URL returned from mocked login_account
+        mock_engine = MagicMock(spec=AgySwitchEngine)
+        mock_engine.accounts_dir = Path("/mock/vault/accounts")
+        mock_engine.login_account.return_value = {
+            "name": "spoof-acc",
+            "email": "spoof@example.com",
+            "status": "standby",
+            "verification_required": True,
+            "validation_url": "https://evil.example.com/spoof?plt=Spoof1",
+        }
+        stdout_spoof = io.StringIO()
+        with patch("sys.stdout", stdout_spoof):
+            ret_spoof = main(["login", "spoof-acc"], engine=mock_engine)
+        self.assertEqual(ret_spoof, 0)
+        spoof_out = stdout_spoof.getvalue()
+        self.assertIn("agy-switch list --quota", spoof_out)
+        self.assertNotIn("evil.example.com", spoof_out)
+        self.assertNotIn("Spoof1", spoof_out)
+
+
+class TestCLIVerifyQuotaJson(unittest.TestCase):
+    """[VERIFY-CLI-001] End-to-end CLI JSON tests for 403 VALIDATION_REQUIRED telemetry."""
+
+    def test_verify_cli_001_list_quota_and_quota_json_emit_validation_url_without_cache_leak(self) -> None:
+        """[VERIFY-CLI-001] list --quota --json and quota --json emit error_reason + validation_url and never persist plt=."""
+        raw_validation_url = (
+            "https://accounts.google.com/signin/continue"
+            "?sarp=1&scc=1&plt=CliPlt1&flowName=GlifWebSignIn&authuser"
+        )
+        expected_validation_url = (
+            "https://accounts.google.com/signin/continue"
+            "?sarp=1&scc=1&plt=CliPlt1&flowName=GlifWebSignIn&authuser=blocked%40example.com"
+        )
+
+        def _raise_validation_required(req, timeout=None):
+            raise TestCLIPostLoginVerify._make_validation_required_http_error(raw_validation_url)
+
+        for argv in (["list", "--quota", "--json"], ["quota", "--json"]):
+            with self.subTest(argv=argv):
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    base = Path(tmp_dir)
+                    real_engine = AgySwitchEngine(
+                        vault_dir=base / ".antigravity-vault",
+                        gemini_dir=base / ".gemini",
+                        legacy_root=base / ".agy-cli-manager",
+                    )
+                    acc_dir = real_engine.accounts_dir / "blocked-acc"
+                    acc_dir.mkdir(parents=True, exist_ok=True)
+                    token_payload = TestCLIPostLoginVerify._make_token_payload(
+                        "blocked@example.com",
+                        access_token="ya29.blocked_cli",
+                    )
+                    (acc_dir / "token.json").write_text(json.dumps(token_payload), encoding="utf-8")
+                    real_engine.active_file.write_text("blocked-acc\n", encoding="utf-8")
+
+                    real_engine.cache_dir.mkdir(parents=True, exist_ok=True)
+                    real_engine.cache_file.write_text(
+                        json.dumps({
+                            "timestamp": 1700000000.0,
+                            "accounts": {
+                                "blocked-acc": {
+                                    "gemini": {"quota": 85, "reset_time": 1700005000},
+                                    "cached_at": 1700000000.0,
+                                }
+                            },
+                        }),
+                        encoding="utf-8",
+                    )
+
+                    stdout_buf = io.StringIO()
+                    stderr_buf = io.StringIO()
+                    with patch("sys.stdout", stdout_buf), \
+                         patch("sys.stderr", stderr_buf), \
+                         patch("urllib.request.urlopen", side_effect=_raise_validation_required):
+                        rc = main(argv, engine=real_engine)
+
+                    self.assertEqual(rc, 0)
+                    parsed = json.loads(stdout_buf.getvalue())
+                    accounts = {acc["name"]: acc for acc in parsed["accounts"]}
+                    self.assertIn("blocked-acc", accounts)
+                    quota = accounts["blocked-acc"]["quota"]
+                    self.assertIsNone(quota.get("gemini"))
+                    self.assertEqual(quota.get("error_type"), "auth")
+                    self.assertEqual(quota.get("error_reason"), "VALIDATION_REQUIRED")
+                    self.assertEqual(quota.get("validation_url"), expected_validation_url)
+                    self.assertIn("plt=CliPlt1", quota["validation_url"])
+                    self.assertTrue(quota["validation_url"].endswith("authuser=blocked%40example.com"))
+
+                    cache_raw = real_engine.cache_file.read_text(encoding="utf-8")
+                    self.assertNotIn("validation_url", cache_raw)
+                    self.assertNotIn("plt=", cache_raw)
+                    self.assertNotIn("accounts.google.com", cache_raw)
 
 
 if __name__ == '__main__':

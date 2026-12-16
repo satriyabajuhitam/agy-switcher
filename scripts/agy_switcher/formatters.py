@@ -1,6 +1,6 @@
 """Terminal output formatters and status reporting for agy-switch.
 
-Layer 1 Core Services module: Depends only on Layer 0 (models) and standard library.
+Layer 1 Core Services module: Depends only on Layer 0 (models, security) and standard library.
 Pure Python 3.10+ standard library. Zero external dependencies.
 """
 
@@ -13,7 +13,12 @@ import re
 import time
 from typing import Any, Mapping
 
-from agy_switcher.models import DiagnosticReport
+from agy_switcher.models import (
+    VALIDATION_REQUIRED_REASON,
+    DiagnosticReport,
+    is_validation_required_reason,
+)
+from agy_switcher.security import normalize_validation_url
 
 
 @dataclass(frozen=True)
@@ -257,6 +262,49 @@ def _resolve_cached_at(
     return None
 
 
+def _is_live_validation_required(acc: Mapping[str, Any], model: str = "gemini") -> bool:
+    """Returns True when an account's live quota payload carries error_reason == VALIDATION_REQUIRED."""
+    raw_quota = acc.get("quota")
+    if not isinstance(raw_quota, dict):
+        return False
+    if is_validation_required_reason(raw_quota.get("error_reason")):
+        return True
+    model_data = raw_quota.get(_normalize_target_model(model))
+    if isinstance(model_data, dict) and is_validation_required_reason(model_data.get("error_reason")):
+        return True
+    return False
+
+
+def _extract_account_email(acc: Mapping[str, Any]) -> str | None:
+    """Extracts a trimmed non-empty account email or returns None."""
+    raw_email = acc.get("email")
+    if isinstance(raw_email, str) and raw_email.strip():
+        return raw_email.strip()
+    return None
+
+
+def _extract_live_validation_url(acc: Mapping[str, Any], model: str = "gemini") -> str | None:
+    """Re-validates and returns the allowlisted Targeted Verification URL from live quota payload."""
+    raw_quota = acc.get("quota")
+    if not isinstance(raw_quota, dict):
+        return None
+    raw_url: object = raw_quota.get("validation_url")
+    if raw_url is None:
+        model_data = raw_quota.get(_normalize_target_model(model))
+        if isinstance(model_data, dict):
+            raw_url = model_data.get("validation_url")
+    return normalize_validation_url(
+        raw_url if isinstance(raw_url, str) else None,
+        email=_extract_account_email(acc),
+    )
+
+
+def _is_auth_error_validation_required(acc: Mapping[str, Any]) -> bool:
+    """Returns True when persisted auth_error metadata carries error_reason == VALIDATION_REQUIRED."""
+    raw_auth_err = acc.get("auth_error")
+    return isinstance(raw_auth_err, dict) and is_validation_required_reason(raw_auth_err.get("error_reason"))
+
+
 def _format_model_quota_summary(
     acc: dict[str, Any],
     model: str = "gemini",
@@ -271,6 +319,9 @@ def _format_model_quota_summary(
     q_root: dict[str, Any] = raw_quota_val if isinstance(raw_quota_val, dict) else {}
     raw_model_data = q_root.get(model_key)
     model_data: dict[str, Any] | None = raw_model_data if isinstance(raw_model_data, dict) else None
+
+    if _is_live_validation_required(acc, model=model_key):
+        return "Verification Required (403)"
 
     if q_root.get("error") or model_data is None or model_data.get("error"):
         return "Error / Unreachable"
@@ -337,13 +388,21 @@ def _has_auth_error(acc: dict[str, Any]) -> bool:
     return bool(val)
 
 
+def _format_auth_badge(acc: dict[str, Any]) -> str:
+    """Formats the quarantine status badge, distinguishing Verification Required from generic Auth Error."""
+    if _is_auth_error_validation_required(acc):
+        return " (Verification Required)"
+    if _has_auth_error(acc):
+        return " (Auth Error)"
+    return ""
+
+
 def _format_account_status_label(acc: dict[str, Any]) -> str:
     """Formats the base status label with optional validity and auth quarantine badges."""
     status = "Active" if acc.get("is_active") else "Standby"
     if not acc.get("valid", True):
         status += " (Invalid)"
-    if _has_auth_error(acc):
-        status += " (Auth Error)"
+    status += _format_auth_badge(acc)
     return status
 
 
@@ -375,18 +434,24 @@ def format_accounts_listicle(
 
         if show_quota:
             quota_summary = _format_model_quota_summary(acc, model=model_clean, current_timestamp=current_timestamp)
-            auth_badge = " (Auth Error)" if _has_auth_error(acc) else ""
+            auth_badge = _format_auth_badge(acc)
             lines.append(f"{prefix}{auth_badge} — {model_label}: {quota_summary}")
         else:
             status = _format_account_status_label(acc)
             lines.append(f"{prefix} [{status}]")
 
-    _append_accounts_footer(lines, result)
+    _append_accounts_footer(lines, result, show_quota=show_quota, target_model=model_clean)
     return "\n".join(lines)
 
 
-def _append_accounts_footer(lines: list[str], result: dict[str, Any]) -> None:
-    """Appends active account, local desync warning, and pending reload footer lines."""
+def _append_accounts_footer(
+    lines: list[str],
+    result: dict[str, Any],
+    *,
+    show_quota: bool = False,
+    target_model: str = "gemini",
+) -> None:
+    """Appends active account, local desync warning, pending reload, and verification footer lines."""
     raw_active = result.get("active")
     active_acc = raw_active.strip() if isinstance(raw_active, str) else ""
     if active_acc:
@@ -403,6 +468,55 @@ def _append_accounts_footer(lines: list[str], result: dict[str, Any]) -> None:
     pending_detail = _format_pending_reload_detail(result.get("pending_reload"))
     if pending_detail is not None:
         lines.append(f"Pending Reload: {pending_detail}")
+
+    raw_accounts = result.get("accounts")
+    if not isinstance(raw_accounts, list):
+        return
+
+    if show_quota:
+        blocked_accounts = [
+            acc
+            for acc in raw_accounts
+            if isinstance(acc, dict) and _is_live_validation_required(acc, model=target_model)
+        ]
+        if blocked_accounts:
+            lines.append("Verification Required:")
+            for acc in blocked_accounts:
+                acc_name = str(acc.get("name") or "").strip() or "<unknown>"
+                acc_email = _extract_account_email(acc)
+                safe_url = _extract_live_validation_url(acc, model=target_model)
+                if safe_url is not None:
+                    if acc_email is not None:
+                        lines.append(
+                            f"  • {acc_name}: Open in the target Google account profile ({acc_email}) "
+                            f"or an Incognito/Private Window: {safe_url}"
+                        )
+                    else:
+                        lines.append(
+                            f"  • {acc_name}: Email identity is absent; open in an Incognito/Private Window "
+                            f"and sign in to the target Google account: {safe_url}"
+                        )
+                else:
+                    if acc_email is not None:
+                        lines.append(
+                            f"  • {acc_name}: Verify the Google account directly in the target Google account "
+                            f"profile ({acc_email}) or an Incognito/Private Window, then re-run "
+                            "'agy-switch list --quota'."
+                        )
+                    else:
+                        lines.append(
+                            f"  • {acc_name}: Email identity is absent; verify the Google account directly in an "
+                            "Incognito/Private Window, then re-run 'agy-switch list --quota'."
+                        )
+    else:
+        has_quarantined_verification = any(
+            isinstance(acc, dict) and _is_auth_error_validation_required(acc)
+            for acc in raw_accounts
+        )
+        if has_quarantined_verification:
+            lines.append(
+                "Verification Required: Run 'agy-switch list --quota' to obtain a fresh verification link."
+            )
 
 
 def format_accounts_table(
@@ -446,7 +560,7 @@ def format_accounts_table(
         lines.append(line)
 
     lines.append("-" * len(header))
-    _append_accounts_footer(lines, result)
+    _append_accounts_footer(lines, result, show_quota=show_quota, target_model=model_clean)
     return "\n".join(lines)
 
 
@@ -512,6 +626,57 @@ def format_status_report(status: dict[str, Any] | None) -> str:
     return "\n".join(lines)
 
 
+_QUOTED_ALIAS_RE = re.compile(r"'([a-zA-Z0-9._-]+)'")
+_LOGIN_CMD_ALIAS_RE = re.compile(r"'agy-switch login ([a-zA-Z0-9._-]+)'")
+_CLAUSE_SPLIT_RE = re.compile(r"(?:\.\s+|\s*;\s*|\n+)")
+
+
+def _parse_diagnostic_remediation_clauses(
+    message: str,
+) -> tuple[list[str], bool, list[str], bool]:
+    """Separates VALIDATION_REQUIRED clauses from standard auth/token-failure login clauses.
+
+    Returns (verification_accounts, has_generic_verification, login_accounts, has_generic_login).
+    """
+    verification_accounts: list[str] = []
+    has_generic_verification = False
+    raw_login_accounts: list[str] = []
+    saw_explicit_generic_login = False
+
+    clauses = [part.strip() for part in _CLAUSE_SPLIT_RE.split(message.strip()) if part.strip()]
+    for clause in clauses:
+        is_verify_clause = VALIDATION_REQUIRED_REASON in clause or (
+            "agy-switch list --quota" in clause and "agy-switch login" not in clause
+        )
+        if is_verify_clause:
+            matches = [m for m in _QUOTED_ALIAS_RE.findall(clause) if m != VALIDATION_REQUIRED_REASON]
+            if matches:
+                for acc in matches:
+                    if acc not in verification_accounts:
+                        verification_accounts.append(acc)
+            elif VALIDATION_REQUIRED_REASON in clause:
+                has_generic_verification = True
+        else:
+            matches = [m for m in _QUOTED_ALIAS_RE.findall(clause) if m != VALIDATION_REQUIRED_REASON]
+            cmd_matches = [m for m in _LOGIN_CMD_ALIAS_RE.findall(clause) if m != VALIDATION_REQUIRED_REASON]
+            for acc in (*matches, *cmd_matches):
+                if acc not in raw_login_accounts:
+                    raw_login_accounts.append(acc)
+            if "agy-switch login <alias>" in clause:
+                saw_explicit_generic_login = True
+
+    verification_set = set(verification_accounts)
+    login_accounts = [acc for acc in raw_login_accounts if acc not in verification_set]
+    has_generic_login = (
+        not login_accounts
+        and (
+            saw_explicit_generic_login
+            or (not verification_accounts and not has_generic_verification)
+        )
+    )
+    return verification_accounts, has_generic_verification, login_accounts, has_generic_login
+
+
 def format_diagnostic_report(report: DiagnosticReport) -> str:
     """Formats 5-layer diagnostic report as a numbered terminal listicle with visual status indicators."""
     lines: list[str] = [
@@ -520,19 +685,37 @@ def format_diagnostic_report(report: DiagnosticReport) -> str:
     ]
 
     unfixable_accounts: list[str] = []
+    unfixable_verification_accounts: list[str] = []
+    has_generic_verification_action = False
 
     for idx, item in enumerate(report.items, start=1):
         check_name = item.title or item.name
         lines.append(f"{idx}. [{item.status}] {check_name}: {item.message}")
         if item.status in ("WARN", "FAIL") and not item.can_fix:
             if item.category in ("token_integrity", "dual_sync") or item.layer in (2, 3):
-                matches = re.findall(r"'([a-zA-Z0-9._-]+)'", item.message)
-                if matches:
-                    for acc in matches:
-                        lines.append(f"   -> Action required: Run 'agy-switch login {acc}' to re-authenticate.")
-                        if acc not in unfixable_accounts:
-                            unfixable_accounts.append(acc)
-                else:
+                (
+                    verify_accs,
+                    has_generic_verify,
+                    login_accs,
+                    has_generic_login,
+                ) = _parse_diagnostic_remediation_clauses(item.message)
+
+                if verify_accs or has_generic_verify:
+                    lines.append(
+                        "   -> Action required: Run 'agy-switch list --quota' to obtain a fresh verification link."
+                    )
+                    for acc in verify_accs:
+                        if acc not in unfixable_verification_accounts:
+                            unfixable_verification_accounts.append(acc)
+                    if has_generic_verify and not verify_accs:
+                        has_generic_verification_action = True
+
+                for acc in login_accs:
+                    lines.append(f"   -> Action required: Run 'agy-switch login {acc}' to re-authenticate.")
+                    if acc not in unfixable_accounts:
+                        unfixable_accounts.append(acc)
+
+                if has_generic_login:
                     lines.append("   -> Action required: Run 'agy-switch login <alias>' to re-authenticate.")
                     if "<alias>" not in unfixable_accounts:
                         unfixable_accounts.append("<alias>")
@@ -548,9 +731,15 @@ def format_diagnostic_report(report: DiagnosticReport) -> str:
     lines.append(f"  • Failures     : {summary.get('failed', 0)}")
     lines.append(f"  • Overall      : {report.overall_status}")
 
-    if unfixable_accounts:
+    if unfixable_accounts or unfixable_verification_accounts or has_generic_verification_action:
         lines.append("-------------------------------------------------------------")
         lines.append("Action Required for Unfixable Items:")
+        for acc in unfixable_verification_accounts:
+            lines.append(
+                f"  • Run 'agy-switch list --quota' to obtain a fresh verification link for '{acc}'."
+            )
+        if has_generic_verification_action and not unfixable_verification_accounts:
+            lines.append("  • Run 'agy-switch list --quota' to obtain a fresh verification link.")
         for acc in unfixable_accounts:
             lines.append(f"  • Run 'agy-switch login {acc}' to re-authenticate or restore credentials.")
 

@@ -25,6 +25,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -819,6 +820,158 @@ class TestCLIDispatcher(unittest.TestCase):
             code = main(["switch", "--auto"], engine=self.engine)
         self.assertEqual(code, 0)
         self.engine.switch_tokens.assert_called_once_with("acc2", restart_server=True, force=True)
+
+
+class TestVerificationReexportParity(unittest.TestCase):
+    """Validates [VERIFY-PARSE-005] verification constant and URL helper re-export parity."""
+
+    def test_verification_reexport_surface_parity(self):
+        """[VERIFY-PARSE-005] VALIDATION_REQUIRED_REASON, ALLOWED_VALIDATION_HOST, and normalize_validation_url keep 100% parity."""
+        import agy_switcher.models as models_mod
+        import agy_switcher.security as security_mod
+        import agy_switcher.telemetry as telemetry_mod
+
+        pkg_dir = set(dir(agy_switcher))
+        launcher_dir = set(dir(agy_switch))
+
+        for sym in ("VALIDATION_REQUIRED_REASON", "ALLOWED_VALIDATION_HOST", "normalize_validation_url"):
+            self.assertIn(sym, agy_switcher.__all__)
+            self.assertIn(sym, agy_switch.__all__)
+            self.assertIn(sym, pkg_dir)
+            self.assertIn(sym, launcher_dir)
+            self.assertIs(getattr(telemetry_mod, sym), getattr(agy_switcher, sym))
+            self.assertIs(getattr(agy_switcher, sym), getattr(agy_switch, sym))
+
+        self.assertIn("VALIDATION_REQUIRED_REASON", models_mod.__all__)
+        self.assertIn("ALLOWED_VALIDATION_HOST", models_mod.__all__)
+        self.assertIn("normalize_validation_url", security_mod.__all__)
+        self.assertIs(models_mod.VALIDATION_REQUIRED_REASON, agy_switcher.VALIDATION_REQUIRED_REASON)
+        self.assertIs(models_mod.ALLOWED_VALIDATION_HOST, agy_switcher.ALLOWED_VALIDATION_HOST)
+        self.assertIs(security_mod.normalize_validation_url, agy_switcher.normalize_validation_url)
+
+        self.assertEqual(agy_switcher.VALIDATION_REQUIRED_REASON, "VALIDATION_REQUIRED")
+        self.assertEqual(agy_switcher.ALLOWED_VALIDATION_HOST, "accounts.google.com")
+        sample_url = "https://accounts.google.com/signin/continue?plt=Tok1&authuser"
+        expected_url = "https://accounts.google.com/signin/continue?plt=Tok1&authuser=u%40example.com"
+        self.assertEqual(agy_switcher.normalize_validation_url(sample_url, email="u@example.com"), expected_url)
+        self.assertEqual(agy_switch.normalize_validation_url(sample_url, email="u@example.com"), expected_url)
+        self.assertIsNone(agy_switch.normalize_validation_url("https://evil.com/signin?plt=1", email="u@example.com"))
+
+    def test_verification_reexport_isolated_import_order_and_lazy_boundary(self):
+        """[VERIFY-PARSE-005] Importing verification symbols preserves PEP 562 lazy loading and agy_switch-first identity."""
+        cmd = [
+            sys.executable,
+            "-c",
+            "import sys; sys.path.insert(0, 'scripts'); "
+            "import agy_switcher; "
+            "_ = (agy_switcher.VALIDATION_REQUIRED_REASON, agy_switcher.ALLOWED_VALIDATION_HOST, agy_switcher.normalize_validation_url); "
+            "assert 'agy_switcher.telemetry' not in sys.modules; "
+            "assert 'agy_switcher.vault' not in sys.modules; "
+            "assert 'agy_switcher.cli' not in sys.modules; "
+            "import agy_switch, agy_switcher.telemetry as tel; "
+            "syms = ('VALIDATION_REQUIRED_REASON', 'ALLOWED_VALIDATION_HOST', 'normalize_validation_url'); "
+            "assert all(getattr(tel, s) is getattr(agy_switcher, s) is getattr(agy_switch, s) for s in syms); "
+            "print('OK')",
+        ]
+        res = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, f"Stderr: {res.stderr}")
+        self.assertIn("OK", res.stdout)
+
+
+class TestSkillVerificationContract(unittest.TestCase):
+    """Validates Procedure B & Procedure E Account Verification Gate contract in skills/agy-switch/SKILL.md."""
+
+    @staticmethod
+    def _read_skill_md() -> str:
+        skill_path = REPO_ROOT / "skills" / "agy-switch" / "SKILL.md"
+        return skill_path.read_text(encoding="utf-8")
+
+    @staticmethod
+    def _extract_procedure_section(skill_text: str, heading_prefix: str) -> str:
+        lines = skill_text.splitlines()
+        start_idx: int | None = None
+        for idx, line in enumerate(lines):
+            if line.startswith(heading_prefix):
+                start_idx = idx
+                break
+        if start_idx is None:
+            return ""
+        end_idx = len(lines)
+        for idx in range(start_idx + 1, len(lines)):
+            stripped = lines[idx].strip()
+            if stripped.startswith("### ") or stripped.startswith("## ") or stripped == "---":
+                end_idx = idx
+                break
+        return "\n".join(lines[start_idx:end_idx])
+
+    def test_skill_procedure_e_account_verification_gate(self):
+        """[VERIFY-SKILL-001] SKILL.md defines Procedure E for 403 VALIDATION_REQUIRED with verbatim Targeted Verification URL forwarding."""
+        skill_text = self._read_skill_md()
+        proc_e = self._extract_procedure_section(skill_text, "### Procedure E:")
+        self.assertTrue(proc_e, "skills/agy-switch/SKILL.md must define '### Procedure E:'")
+        self.assertIn("403 VALIDATION_REQUIRED", proc_e)
+        self.assertIn("Account Verification Gate", proc_e)
+        self.assertIn("Targeted Verification URL", proc_e)
+        self.assertIn("authuser=<email>", proc_e)
+        self.assertRegex(
+            proc_e,
+            r"(?is)forward\b.{0,120}\bverbatim\b.{0,120}authuser=<email>",
+        )
+        self.assertRegex(
+            proc_e,
+            r"(?is)browser profile\b.{0,60}\bincognito",
+        )
+        self.assertRegex(
+            proc_e,
+            r"(?is)after\b.{0,80}agy-switch list --quota",
+        )
+
+    def test_skill_procedure_b_email_omission_preserved_alongside_procedure_e(self):
+        """[VERIFY-SKILL-002] Procedure B preserves email omission & no Markdown tables while Procedure E scopes authuser=<email> to 403 VALIDATION_REQUIRED."""
+        skill_text = self._read_skill_md()
+        proc_b = self._extract_procedure_section(skill_text, "### Procedure B:")
+        proc_e = self._extract_procedure_section(skill_text, "### Procedure E:")
+        self.assertTrue(proc_b, "Procedure B section missing")
+        self.assertTrue(proc_e, "Procedure E section missing")
+
+        self.assertIn("NO MARKDOWN TABLES IN CHAT", proc_b)
+        self.assertIn("emails are omitted", proc_b)
+        self.assertIn("- `<name>` —", proc_b)
+        self.assertNotRegex(proc_b, r"(?m)^\|\s*:?---")
+        self.assertRegex(
+            proc_e,
+            r"(?is)Procedure B.{0,180}authuser=<email>.{0,120}strictly.{0,80}403 VALIDATION_REQUIRED",
+        )
+
+    def test_skill_procedure_e_prohibitions_authuser_and_login(self):
+        """[VERIFY-SKILL-ERR-001] Procedure E prohibits stripping authuser=<email>, copying blank &authuser, or advising agy-switch login."""
+        skill_text = self._read_skill_md()
+        proc_e = self._extract_procedure_section(skill_text, "### Procedure E:")
+        self.assertTrue(proc_e, "Procedure E section missing")
+
+        self.assertRegex(
+            proc_e,
+            r"(?im)^[^\n]*(?:NEVER|never)\b[^\n]*\badvise\b[^\n]*agy-switch login[^\n]*403 VALIDATION_REQUIRED",
+        )
+        self.assertRegex(
+            proc_e,
+            r"(?im)^[^\n]*(?:NEVER|never)\b[^\n]*\bstrip\b[^\n]*authuser=<email>",
+        )
+        self.assertRegex(
+            proc_e,
+            r"(?im)^[^\n]*(?:NEVER|never)\b[^\n]*\bcopy\b[^\n]*&authuser",
+        )
+
+    def test_skill_procedure_e_missing_email_incognito_fallback(self):
+        """[VERIFY-SKILL-EDGE-001] Procedure E mandates Incognito/Private Window guidance when Token Identity email is missing."""
+        skill_text = self._read_skill_md()
+        proc_e = self._extract_procedure_section(skill_text, "### Procedure E:")
+        self.assertTrue(proc_e, "Procedure E section missing")
+
+        self.assertRegex(
+            proc_e,
+            r"(?im)^[^\n]*(?:Missing-Email|unavailable)[^\n]*Incognito/Private Window[^\n]*sign in[^\n]*target Google account",
+        )
 
 
 if __name__ == "__main__":

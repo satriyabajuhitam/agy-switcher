@@ -18,8 +18,13 @@ import time
 from typing import Any, Callable, cast
 
 from agy_switcher.exceptions import AgySwitchError
-from agy_switcher.models import DEFAULT_PENDING_RELOAD_TTL_SECONDS, QuotaStatus
-from agy_switcher.security import enqueue_pending_reload_fail_safe
+from agy_switcher.models import (
+    DEFAULT_PENDING_RELOAD_TTL_SECONDS,
+    VALIDATION_REQUIRED_REASON,
+    QuotaStatus,
+    is_validation_required_reason,
+)
+from agy_switcher.security import enqueue_pending_reload_fail_safe, scrub_validation_urls
 from agy_switcher.telemetry import (
     HTTP_SERVER_ERROR_PATTERN,
     _has_auth_indicator,
@@ -107,6 +112,8 @@ def _has_probe_error_payload(payload: object) -> bool:
         return True
     if str(payload.get("error_type") or "").strip():
         return True
+    if str(payload.get("error_reason") or "").strip():
+        return True
     http_status = _extract_http_status(payload)
     return http_status is not None and http_status >= 400
 
@@ -129,8 +136,37 @@ def _normalize_probe_error_payload(payload: object, probe_error: object = None) 
 
 
 _PROBE_ERROR_METADATA_KEYS = frozenset(
-    {"error", "error_type", "code", "status_code", "http_status", "httpStatus"}
+    {
+        "error",
+        "error_type",
+        "error_reason",
+        "validation_url",
+        "code",
+        "status_code",
+        "http_status",
+        "httpStatus",
+    }
 )
+
+
+def _scrub_text(value: object) -> str:
+    """Collapses whitespace and strips Google verification URLs / plt= tokens from diagnostic text."""
+    if value is None:
+        return ""
+    raw = value if isinstance(value, str) else str(value)
+    return " ".join(scrub_validation_urls(raw).split())
+
+
+def _is_validation_required_payload(payload: object) -> bool:
+    """Returns True when a probe payload carries error_reason == VALIDATION_REQUIRED."""
+    return isinstance(payload, dict) and is_validation_required_reason(payload.get("error_reason"))
+
+
+def _is_validation_required_probe(active_quota: object, client: object) -> bool:
+    """Returns True when a Tier 2 probe hit the Account Verification Gate (payload or client.last_error_reason)."""
+    return _is_validation_required_payload(active_quota) or is_validation_required_reason(
+        getattr(client, "last_error_reason", None)
+    )
 
 
 def _is_schema_drift_probe(active_quota: object, client: object) -> bool:
@@ -182,14 +218,14 @@ def _extract_failover_context(
             raw_err_msg = str(probe_error)
         elif getattr(client, "last_error", None):
             raw_err_msg = str(getattr(client, "last_error"))
-        reason = " ".join(raw_err_msg.split()) or "Authentication failed"
+        reason = _scrub_text(raw_err_msg) or "Authentication failed"
 
         raw_err_type = ""
         if isinstance(active_quota, dict) and active_quota.get("error_type"):
             raw_err_type = str(active_quota.get("error_type"))
         elif getattr(client, "last_error_type", None):
             raw_err_type = str(getattr(client, "last_error_type"))
-        clean_err_type = " ".join(raw_err_type.split()).lower()
+        clean_err_type = _scrub_text(raw_err_type).lower()
         error_type = "auth" if clean_err_type in ("", "http") else clean_err_type
         return "auth_corruption", reason, error_type
 
@@ -202,7 +238,7 @@ def _extract_failover_context(
         return "quota_rotation", f"{display_model} quota unavailable or below threshold", ""
 
     if probe_error is not None:
-        clean_err = " ".join(str(probe_error).split())
+        clean_err = _scrub_text(probe_error)
         return "quota_rotation", f"Active probe fallback ({clean_err})", ""
 
     return "quota_rotation", f"{display_model} quota below threshold", ""
@@ -244,11 +280,19 @@ def _persist_failover_audit(
     reason: str,
     error_type: str,
     timestamp: float,
+    error_reason: str | None = None,
 ) -> None:
-    """Dual-persists failover audit trail to watch.log and cache/failover_state.json fail-safely."""
+    """Dual-persists failover audit trail to watch.log and cache/failover_state.json fail-safely.
+
+    Every persisted string is scrubbed of Google verification URLs and plt= tokens
+    (Ephemeral Audit Isolation); only the safe ``error_reason`` code is recorded.
+    """
     clean_from = " ".join(from_account.split()) if isinstance(from_account, str) and from_account.strip() else ""
     clean_to = " ".join(to_account.split())
-    clean_reason = " ".join(reason.split()) if reason else ""
+    clean_reason = _scrub_text(reason) if reason else ""
+    clean_error_reason = _scrub_text(error_reason) if error_reason else ""
+    if clean_error_reason == VALIDATION_REQUIRED_REASON and VALIDATION_REQUIRED_REASON not in clean_reason:
+        clean_reason = f"{clean_reason} ({VALIDATION_REQUIRED_REASON})" if clean_reason else VALIDATION_REQUIRED_REASON
 
     try:
         from agy_switcher.presence import _resolve_vault_log_path
@@ -288,12 +332,14 @@ def _persist_failover_audit(
         try:
             record_auth_error = getattr(engine, "record_auth_error", None)
             if callable(record_auth_error):
-                record_auth_error(
-                    clean_from,
-                    error=clean_reason,
-                    error_type=error_type or "auth",
-                    timestamp=timestamp,
-                )
+                auth_kwargs: dict[str, Any] = {
+                    "error": clean_reason,
+                    "error_type": error_type or "auth",
+                    "timestamp": timestamp,
+                }
+                if clean_error_reason:
+                    auth_kwargs["error_reason"] = clean_error_reason
+                record_auth_error(clean_from, **auth_kwargs)
         except Exception as auth_exc:
             print(f"[agy-switch hook] Warning: Failed to persist auth quarantine state: {auth_exc}", file=sys.stderr)
 
@@ -366,9 +412,13 @@ def handle_pre_invocation_hook(engine: AgySwitchEngine) -> int:
             # Tier 2 (Single-Account Probe - ~300ms Overhead)
             probe_error = None
             active_quota = None
+            is_active_validation_required = False
             if active_name:
                 try:
                     _, active_quota = fetch_account_quota(engine, active_name, client=client)
+                    is_active_validation_required = _has_probe_error_payload(active_quota) and (
+                        _is_validation_required_probe(active_quota, client)
+                    )
                     if _has_probe_error_payload(active_quota):
                         assert isinstance(active_quota, dict)
                         if active_quota.get("error"):
@@ -378,7 +428,11 @@ def handle_pre_invocation_hook(engine: AgySwitchEngine) -> int:
                             probe_error = (
                                 f"HTTP {http_status}"
                                 if http_status is not None
-                                else str(active_quota.get("error_type") or "Probe error")
+                                else str(
+                                    active_quota.get("error_type")
+                                    or active_quota.get("error_reason")
+                                    or "Probe error"
+                                )
                             )
                 except Exception as probe_exc:
                     probe_error = probe_exc
@@ -399,16 +453,24 @@ def handle_pre_invocation_hook(engine: AgySwitchEngine) -> int:
                 if probe_error is not None:
                     # Active Probe Error Classification
                     err_obj = _normalize_probe_error_payload(active_quota, probe_error)
-                    if is_auth_err_fn(err_obj, client=client):
+                    safe_probe_error = _scrub_text(probe_error)
+                    if is_active_validation_required:
+                        # Account Verification Gate: rotate away; never surface the plt= URL
+                        print(
+                            f"[agy-switch hook] Active account '{active_name}' requires Google account verification "
+                            f"({VALIDATION_REQUIRED_REASON}). Triggering Tier 3 failover.",
+                            file=sys.stderr,
+                        )
+                    elif is_auth_err_fn(err_obj, client=client):
                         # Auth/token corruption: do not fall back to cache; signal Tier 3 failover
-                        print(f"[agy-switch hook] Active account '{active_name}' auth corruption: {probe_error}. Triggering Tier 3 failover.", file=sys.stderr)
+                        print(f"[agy-switch hook] Active account '{active_name}' auth corruption: {safe_probe_error}. Triggering Tier 3 failover.", file=sys.stderr)
                     elif is_net_err_fn(err_obj, client=client) or is_net_err_fn(probe_error, client=client):
                         # Transient transport failure: attempt fallback to cached quota
                         if isinstance(active_cache, dict):
                             cached_status = rot_engine.get_quota_status(active_cache, model_key=model_key)
                             if cached_status is not None and cached_status.fraction >= threshold:
                                 # Retain active account silently without emitting false alarms
-                                print(f"[agy-switch hook] Active account '{active_name}' network error: {probe_error}. Retaining active via cache ({cached_status.remaining_percentage()}%).", file=sys.stderr)
+                                print(f"[agy-switch hook] Active account '{active_name}' network error: {safe_probe_error}. Retaining active via cache ({cached_status.remaining_percentage()}%).", file=sys.stderr)
                                 sys.stdout.write(json.dumps({}) + "\n")
                                 sys.stdout.flush()
                                 return 0
@@ -418,7 +480,7 @@ def handle_pre_invocation_hook(engine: AgySwitchEngine) -> int:
                             for acc_id, q_data in accounts_cache.items()
                         )
                         if not has_standby_cache:
-                            print(f"[agy-switch hook] Active account '{active_name}' network error: {probe_error}. Retaining active silently (no standby cache).", file=sys.stderr)
+                            print(f"[agy-switch hook] Active account '{active_name}' network error: {safe_probe_error}. Retaining active silently (no standby cache).", file=sys.stderr)
                             sys.stdout.write(json.dumps({}) + "\n")
                             sys.stdout.flush()
                             return 0
@@ -460,7 +522,11 @@ def handle_pre_invocation_hook(engine: AgySwitchEngine) -> int:
                     entry = dict(q_data)
                     entry["cached_at"] = now
                     combined_quotas[acc_name] = entry
-                elif q_data is not None and is_auth_err_fn(_normalize_probe_error_payload(q_data), client=client):
+                elif q_data is not None and (
+                    (_has_probe_error_payload(q_data) and _is_validation_required_payload(q_data))
+                    or is_auth_err_fn(_normalize_probe_error_payload(q_data), client=client)
+                ):
+                    # Revoked/corrupt tokens and Account Verification Gate standbys are never rotation candidates
                     combined_quotas.pop(acc_name, None)
                     evict_keys.add(acc_name)
                     terminal_auth_keys.add(acc_name)
@@ -479,7 +545,11 @@ def handle_pre_invocation_hook(engine: AgySwitchEngine) -> int:
             # If active account had auth corruption, remove it from combined_quotas so it does not fall back to stale cache
             err_obj = _normalize_probe_error_payload(active_quota, probe_error)
             has_active_err = probe_error is not None or _has_probe_error_payload(active_quota)
-            is_active_auth_err = bool(active_name and has_active_err and is_auth_err_fn(err_obj, client=client))
+            is_active_auth_err = bool(
+                active_name
+                and has_active_err
+                and (is_active_validation_required or is_auth_err_fn(err_obj, client=client))
+            )
             if is_active_auth_err and active_name:
                 combined_quotas.pop(active_name, None)
                 evict_keys.add(active_name)
@@ -560,11 +630,23 @@ def handle_pre_invocation_hook(engine: AgySwitchEngine) -> int:
                     reason=reason,
                     error_type=error_type,
                     timestamp=now,
+                    error_reason=(
+                        VALIDATION_REQUIRED_REASON
+                        if trigger == "auth_corruption" and is_active_validation_required
+                        else None
+                    ),
                 )
 
                 status = rot_engine.get_quota_status(combined_quotas.get(target_account, {}), model_key=model_key)
                 pct = status.remaining_percentage() if status is not None else "Unknown"
-                if trigger == "auth_corruption" and active_name:
+                if trigger == "auth_corruption" and active_name and is_active_validation_required:
+                    ephemeral_msg = (
+                        f"🔄 Auto-rotated to **{target_account}** for {display_model} ({pct}% remaining) "
+                        f"because **{active_name}** requires Google account verification "
+                        f"({VALIDATION_REQUIRED_REASON}). "
+                        f"Run `agy-switch list --quota` to obtain a fresh verification link."
+                    )
+                elif trigger == "auth_corruption" and active_name:
                     ephemeral_msg = (
                         f"🔄 Auto-rotated to **{target_account}** for {display_model} ({pct}% remaining) "
                         f"after auth failure on **{active_name}** ({reason}). "
@@ -583,9 +665,9 @@ def handle_pre_invocation_hook(engine: AgySwitchEngine) -> int:
                 return 0
 
         except Exception as qc_exc:
-            print(f"[agy-switch hook] QuotaClient/RotationEngine error: {qc_exc}", file=sys.stderr)
+            print(f"[agy-switch hook] QuotaClient/RotationEngine error: {_scrub_text(qc_exc)}", file=sys.stderr)
     except Exception as exc:
-        print(f"[agy-switch hook] Error parsing stdin: {exc}", file=sys.stderr)
+        print(f"[agy-switch hook] Error parsing stdin: {_scrub_text(exc)}", file=sys.stderr)
     sys.stdout.write(json.dumps({}) + "\n")
     sys.stdout.flush()
     return 0

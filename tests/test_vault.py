@@ -192,6 +192,8 @@ class TestAgySwitchEngine(unittest.TestCase):
             return _StubLoginProcess(returncode=0)
 
         with patch.object(self.engine, "resolve_agy_binary", return_value="/bin/mock_agy"), \
+             patch.object(self.engine.supervisor, "get_cloud_code_endpoint", return_value=None), \
+             patch("agy_switcher.telemetry.QuotaClient.fetch_quota", return_value={}), \
              patch("subprocess.Popen", side_effect=mock_popen):
             return self.engine.login_account(alias, force=True)
 
@@ -234,7 +236,13 @@ class TestAgySwitchEngine(unittest.TestCase):
                 else:
                     self.assertEqual(
                         result,
-                        {"name": alias, "email": "userinfo@example.com", "status": "standby"},
+                        {
+                            "name": alias,
+                            "email": "userinfo@example.com",
+                            "status": "standby",
+                            "verification_required": False,
+                            "validation_url": None,
+                        },
                     )
 
     def test_add_account_and_login_skip_userinfo_when_id_token_email_present(self) -> None:
@@ -291,7 +299,16 @@ class TestAgySwitchEngine(unittest.TestCase):
                     if method == "add_account":
                         self.assertEqual(result, {"name": alias, "email": None})
                     else:
-                        self.assertEqual(result, {"name": alias, "email": None, "status": "standby"})
+                        self.assertEqual(
+                            result,
+                            {
+                                "name": alias,
+                                "email": None,
+                                "status": "standby",
+                                "verification_required": False,
+                                "validation_url": None,
+                            },
+                        )
 
     def test_add_account_and_login_skip_userinfo_when_id_token_has_email(self) -> None:
         """Registration resolves existing id_token JWT email without calling Google UserInfo."""
@@ -313,7 +330,13 @@ class TestAgySwitchEngine(unittest.TestCase):
                 else:
                     self.assertEqual(
                         result,
-                        {"name": alias, "email": "jwt_user@example.com", "status": "standby"},
+                        {
+                            "name": alias,
+                            "email": "jwt_user@example.com",
+                            "status": "standby",
+                            "verification_required": False,
+                            "validation_url": None,
+                        },
                     )
 
     def test_add_account_and_login_userinfo_fallback_when_jwt_lacks_email_claim(self) -> None:
@@ -341,7 +364,13 @@ class TestAgySwitchEngine(unittest.TestCase):
                 else:
                     self.assertEqual(
                         result,
-                        {"name": alias, "email": "from_userinfo@example.com", "status": "standby"},
+                        {
+                            "name": alias,
+                            "email": "from_userinfo@example.com",
+                            "status": "standby",
+                            "verification_required": False,
+                            "validation_url": None,
+                        },
                     )
 
     def test_add_account_and_login_userinfo_incomplete_read_and_control_char_token_degrade(self) -> None:
@@ -376,7 +405,16 @@ class TestAgySwitchEngine(unittest.TestCase):
                 if method == "add_account":
                     self.assertEqual(result, {"name": alias, "email": None})
                 else:
-                    self.assertEqual(result, {"name": alias, "email": None, "status": "standby"})
+                    self.assertEqual(
+                        result,
+                        {
+                            "name": alias,
+                            "email": None,
+                            "status": "standby",
+                            "verification_required": False,
+                            "validation_url": None,
+                        },
+                    )
 
         ctrl_payload = make_token_payload_without_identity(access_token="ya29.bad\r\nX-Injected: 1")
         with patch("urllib.request.urlopen") as mock_urlopen:
@@ -461,7 +499,16 @@ class TestAgySwitchEngine(unittest.TestCase):
                     if method == "add_account":
                         self.assertEqual(result, {"name": alias, "email": None})
                     else:
-                        self.assertEqual(result, {"name": alias, "email": None, "status": "standby"})
+                        self.assertEqual(
+                            result,
+                            {
+                                "name": alias,
+                                "email": None,
+                                "status": "standby",
+                                "verification_required": False,
+                                "validation_url": None,
+                            },
+                        )
 
         # Pre-populated invalid id_token_email values are stripped across all registration methods
         invalid_presets: list[tuple[str, object]] = [
@@ -485,7 +532,16 @@ class TestAgySwitchEngine(unittest.TestCase):
                     if method == "add_account":
                         self.assertEqual(result, {"name": alias, "email": None})
                     else:
-                        self.assertEqual(result, {"name": alias, "email": None, "status": "standby"})
+                        self.assertEqual(
+                            result,
+                            {
+                                "name": alias,
+                                "email": None,
+                                "status": "standby",
+                                "verification_required": False,
+                                "validation_url": None,
+                            },
+                        )
 
     def test_fetch_google_userinfo_email_rejects_invalid_url_scheme_and_netloc(self) -> None:
         """_fetch_google_userinfo_email rejects non-HTTP(S) schemes or empty netloc before urlopen."""
@@ -987,6 +1043,7 @@ class TestAgySwitchEngine(unittest.TestCase):
             return _mock_popen
 
         with patch("builtins.input", return_value="y") as mock_input, \
+             patch.object(self.engine.supervisor, "get_cloud_code_endpoint", return_value=None), \
              patch.object(self.engine, "resolve_agy_binary", return_value="/bin/mock_agy") as mock_resolve, \
              patch("subprocess.Popen", side_effect=make_jetski_popen(jetski_confirm_payload)) as mock_popen:
             res_confirm = self.engine.login_account("existing-acc", force=False)
@@ -1004,6 +1061,7 @@ class TestAgySwitchEngine(unittest.TestCase):
         )
 
         with patch("builtins.input") as mock_input_force, \
+             patch.object(self.engine.supervisor, "get_cloud_code_endpoint", return_value=None), \
              patch.object(self.engine, "resolve_agy_binary", return_value="/bin/mock_agy") as mock_resolve_force, \
              patch("subprocess.Popen", side_effect=make_jetski_popen(jetski_force_payload)) as mock_popen_force:
             res_force = self.engine.login_account("existing-acc", force=True)
@@ -3598,6 +3656,524 @@ class TestVaultTtlRefreshAndStatusMetadata(unittest.TestCase):
             listed_expired = self.engine.list_accounts()
         self.assertNotIn("pending_reload", status_expired)
         self.assertNotIn("pending_reload", listed_expired)
+
+
+class TestVaultVerifyEphemAndAuthGateVerify(unittest.TestCase):
+    """[VERIFY-EPHEM-001 / VERIFY-EPHEM-ERR-001 / VERIFY-EPHEM-ERR-002 / VERIFY-EPHEM-EDGE-002 / AUTH-GATE-VERIFY-002 / AUTH-GATE-VERIFY-ERR-001 / AUTH-GATE-VERIFY-EDGE-002]."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.base_path = Path(self.temp_dir.name)
+        self.vault_dir = self.base_path / ".antigravity-vault"
+        self.gemini_dir = self.base_path / ".gemini"
+        self.legacy_root = self.base_path / ".agy-cli-manager"
+        self.legacy_root.mkdir(parents=True, mode=0o700)
+        self.proc_dir = self.base_path / "proc"
+        self.proc_dir.mkdir(parents=True, mode=0o700)
+        self.engine = AgySwitchEngine(
+            vault_dir=self.vault_dir,
+            gemini_dir=self.gemini_dir,
+            legacy_root=self.legacy_root,
+            proc_dir=self.proc_dir,
+        )
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def _register_account(
+        self,
+        alias: str,
+        email_addr: str | None = "user@example.com",
+        *,
+        set_active: bool = False,
+    ) -> dict[str, object]:
+        payload = (
+            make_valid_token_payload(email=email_addr)
+            if email_addr is not None
+            else make_token_payload_without_identity(access_token=f"ya29.no_email_{alias}")
+        )
+        acc_dir = self.vault_dir / "accounts" / alias
+        acc_dir.mkdir(parents=True, exist_ok=True)
+        (acc_dir / "token.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.chmod(acc_dir / "token.json", 0o600)
+        if set_active:
+            self.engine.set_active_name(alias)
+        return payload
+
+    @staticmethod
+    def _make_validation_required_http_error(
+        validation_url: str | None = "https://accounts.google.com/signin/continue?plt=GatePlt42&authuser",
+    ) -> urllib.error.HTTPError:
+        metadata: dict[str, object] = {}
+        if validation_url is not None:
+            metadata["validation_url"] = validation_url
+        body = json.dumps({
+            "error": {
+                "code": 403,
+                "message": "Account requires verification.",
+                "status": "PERMISSION_DENIED",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "VALIDATION_REQUIRED",
+                        "domain": "cloudcode-pa.googleapis.com",
+                        "metadata": metadata,
+                    }
+                ],
+            }
+        }).encode("utf-8")
+        return urllib.error.HTTPError(
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+            403,
+            "Forbidden",
+            email.message.Message(),
+            io.BytesIO(body),
+        )
+
+    def test_verify_ephem_001_record_auth_error_persists_validation_required_without_url(self) -> None:
+        """[VERIFY-EPHEM-001] record_auth_error persists trimmed error_reason='VALIDATION_REQUIRED' at 0600 without URLs."""
+        state = self.engine.record_auth_error(
+            "new-acc",
+            error="HTTP Error 403: Forbidden (VALIDATION_REQUIRED)",
+            error_type="auth",
+            timestamp=1791202000.0,
+            error_reason="  VALIDATION_REQUIRED  ",
+        )
+        self.assertEqual(state["auth_errors"]["new-acc"]["error_reason"], "VALIDATION_REQUIRED")
+        self.assertEqual(state["auth_errors"]["new-acc"]["error_type"], "auth")
+
+        failover_file = self.engine.failover_state_file
+        self.assertTrue(failover_file.is_file())
+        self.assertEqual(stat.S_IMODE(failover_file.stat().st_mode), 0o600)
+        raw_text = failover_file.read_text(encoding="utf-8")
+        self.assertNotIn("validation_url", raw_text)
+        self.assertNotIn("plt=", raw_text)
+        self.assertNotIn("accounts.google.com", raw_text)
+
+        disk_state = json.loads(raw_text)
+        self.assertEqual(
+            disk_state["auth_errors"]["new-acc"],
+            {
+                "timestamp": 1791202000.0,
+                "error": "HTTP Error 403: Forbidden (VALIDATION_REQUIRED)",
+                "error_type": "auth",
+                "error_reason": "VALIDATION_REQUIRED",
+            },
+        )
+
+        # Backward compatibility: default/omitted or whitespace-only error_reason omits the key
+        self.engine.record_auth_error("plain-acc", error="HTTP Error 401: Unauthorized", timestamp=1791202001.0)
+        self.engine.record_auth_error(
+            "blank-reason-acc",
+            error="HTTP Error 401: Unauthorized",
+            timestamp=1791202002.0,
+            error_reason="   ",
+        )
+        reloaded = json.loads(failover_file.read_text(encoding="utf-8"))
+        self.assertNotIn("error_reason", reloaded["auth_errors"]["plain-acc"])
+        self.assertNotIn("error_reason", reloaded["auth_errors"]["blank-reason-acc"])
+
+    def test_verify_ephem_err_001_scrubs_embedded_urls_and_plt_in_auth_error_and_failover(self) -> None:
+        """[VERIFY-EPHEM-ERR-001] Accidental accounts.google.com or plt= substrings are scrubbed before writing failover_state.json."""
+        leaked_url_msg = (
+            "Verify at https://accounts.google.com/signin/continue?plt=LeakToken123&authuser=a%40b.com "
+            "or token plt=BareLeak456."
+        )
+        self.engine.record_auth_error(
+            "leak-acc",
+            error=leaked_url_msg,
+            error_type="auth",
+            timestamp=1791202100.0,
+            error_reason="VALIDATION_REQUIRED",
+        )
+        self.engine.record_last_failover(
+            from_account="leak-acc",
+            to_account="backup-acc",
+            trigger="auth_corruption",
+            reason=leaked_url_msg,
+            timestamp=1791202105.0,
+        )
+
+        failover_file = self.engine.failover_state_file
+        self.assertEqual(stat.S_IMODE(failover_file.stat().st_mode), 0o600)
+        raw_text = failover_file.read_text(encoding="utf-8")
+        self.assertNotIn("https://accounts.google.com", raw_text)
+        self.assertNotIn("accounts.google.com", raw_text)
+        self.assertNotIn("plt=LeakToken123", raw_text)
+        self.assertNotIn("plt=BareLeak456", raw_text)
+        self.assertNotIn("plt=", raw_text)
+
+        disk_state = json.loads(raw_text)
+        auth_entry = disk_state["auth_errors"]["leak-acc"]
+        self.assertIn("Verify at", auth_entry["error"])
+        self.assertEqual(auth_entry["error_reason"], "VALIDATION_REQUIRED")
+        self.assertIn("Verify at", disk_state["last_failover"]["reason"])
+
+    def test_verify_ephem_err_002_strips_stray_validation_url_on_load_list_and_resave(self) -> None:
+        """[VERIFY-EPHEM-ERR-002] Tampered failover_state.json with stray validation_url key is stripped on load, list, and re-save."""
+        self._register_account("acc1", "acc1@example.com", set_active=True)
+        tampered = {
+            "last_failover": {
+                "timestamp": 1791202200.0,
+                "from_account": "acc1",
+                "to_account": "acc2",
+                "trigger": "auth_corruption",
+                "reason": "Blocked at https://accounts.google.com/signin/continue?plt=StaleLF",
+                "validation_url": "https://accounts.google.com/signin/continue?plt=StaleLF2",
+            },
+            "auth_errors": {
+                "acc1": {
+                    "timestamp": 1791202201.0,
+                    "error": "HTTP 403 (VALIDATION_REQUIRED)",
+                    "error_type": "auth",
+                    "error_reason": "VALIDATION_REQUIRED",
+                    "validation_url": "https://accounts.google.com/signin/continue?plt=Stale99",
+                    "Validation_Url": "https://accounts.google.com/signin/continue?plt=StaleCase",
+                }
+            },
+        }
+        self.engine.failover_state_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+
+        loaded = self.engine.load_failover_state()
+        self.assertIn("acc1", loaded["auth_errors"])
+        self.assertEqual(loaded["auth_errors"]["acc1"]["error_reason"], "VALIDATION_REQUIRED")
+        self.assertNotIn("validation_url", loaded["auth_errors"]["acc1"])
+        self.assertNotIn("Validation_Url", loaded["auth_errors"]["acc1"])
+        loaded_json = json.dumps(loaded)
+        self.assertNotIn("validation_url", loaded_json.lower())
+        self.assertNotIn("plt=", loaded_json)
+        self.assertNotIn("accounts.google.com", loaded_json)
+
+        listed = self.engine.list_accounts()
+        acc1_entry = next(a for a in listed["accounts"] if a["name"] == "acc1")
+        self.assertEqual(acc1_entry["auth_error"]["error_reason"], "VALIDATION_REQUIRED")
+        self.assertNotIn("validation_url", acc1_entry["auth_error"])
+        self.assertNotIn("Stale99", json.dumps(listed))
+
+        # Subsequent write strips stray validation_url from disk as well
+        self.engine.record_auth_error("acc2", error="HTTP 401", timestamp=1791202205.0)
+        resaved_raw = self.engine.failover_state_file.read_text(encoding="utf-8")
+        self.assertNotIn("validation_url", resaved_raw.lower())
+        self.assertNotIn("plt=", resaved_raw)
+        self.assertNotIn("accounts.google.com", resaved_raw)
+
+        # Defense-in-depth: even if load_failover_state is mocked with stray validation_url, list_accounts strips it
+        mocked_state = {
+            "last_failover": None,
+            "auth_errors": {
+                "acc1": {
+                    "timestamp": 1791202201.0,
+                    "error": "HTTP 403",
+                    "error_type": "auth",
+                    "error_reason": "VALIDATION_REQUIRED",
+                    "validation_url": "https://accounts.google.com/signin/continue?plt=MockedLeak",
+                }
+            },
+        }
+        with patch.object(self.engine, "load_failover_state", return_value=mocked_state):
+            listed_mocked = self.engine.list_accounts()
+        acc1_mocked = next(a for a in listed_mocked["accounts"] if a["name"] == "acc1")
+        self.assertNotIn("validation_url", acc1_mocked["auth_error"])
+        self.assertEqual(acc1_mocked["auth_error"]["error_reason"], "VALIDATION_REQUIRED")
+
+    def test_verify_ephem_edge_002_concurrent_record_auth_error_mixed_reasons(self) -> None:
+        """[VERIFY-EPHEM-EDGE-002] Concurrent record_auth_error calls with mixed error_reason serialize safely at 0600."""
+        barrier = threading.Barrier(4)
+        errors: list[BaseException] = []
+        errors_lock = threading.Lock()
+
+        def _worker_verify() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for i in range(15):
+                    self.engine.record_auth_error(
+                        "acc-verify",
+                        error=f"HTTP Error 403: Forbidden (VALIDATION_REQUIRED) #{i}",
+                        error_type="auth",
+                        error_reason="VALIDATION_REQUIRED",
+                    )
+            except BaseException as exc:
+                with errors_lock:
+                    errors.append(exc)
+
+        def _worker_revoked() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for i in range(15):
+                    self.engine.record_auth_error(
+                        "acc-revoked",
+                        error=f"HTTP Error 401: Unauthorized #{i}",
+                        error_type="auth",
+                    )
+            except BaseException as exc:
+                with errors_lock:
+                    errors.append(exc)
+
+        def _worker_other(idx: int) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for i in range(15):
+                    self.engine.record_auth_error(
+                        f"acc-extra-{idx}",
+                        error=f"HTTP Error 403 #{i}",
+                        error_type="auth",
+                        error_reason="VALIDATION_REQUIRED" if idx % 2 == 0 else None,
+                    )
+            except BaseException as exc:
+                with errors_lock:
+                    errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_worker_verify),
+            threading.Thread(target=_worker_revoked),
+            threading.Thread(target=_worker_other, args=(0,)),
+            threading.Thread(target=_worker_other, args=(1,)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual(errors, [])
+        failover_file = self.engine.failover_state_file
+        self.assertTrue(failover_file.is_file())
+        self.assertEqual(stat.S_IMODE(failover_file.stat().st_mode), 0o600)
+
+        disk_state = json.loads(failover_file.read_text(encoding="utf-8"))
+        auth_errors = disk_state["auth_errors"]
+        self.assertEqual(auth_errors["acc-verify"]["error_reason"], "VALIDATION_REQUIRED")
+        self.assertEqual(auth_errors["acc-verify"]["error_type"], "auth")
+        self.assertIn("acc-revoked", auth_errors)
+        self.assertNotIn("error_reason", auth_errors["acc-revoked"])
+        self.assertEqual(auth_errors["acc-extra-0"]["error_reason"], "VALIDATION_REQUIRED")
+        self.assertNotIn("error_reason", auth_errors["acc-extra-1"])
+
+    def test_auth_gate_verify_002_switch_tokens_validation_required_fail_closed_with_targeted_url(self) -> None:
+        """[AUTH-GATE-VERIFY-002] switch_tokens fails closed on VALIDATION_REQUIRED with Targeted Verification URL and safe quarantine."""
+        self._register_account("healthy-acc", "healthy@example.com")
+        self._register_account("verify-acc", "verify@example.com")
+        self._register_account("stale-verify", "stale@example.com")
+
+        self.engine.switch_tokens("healthy-acc", restart_server=False)
+        legacy_state_file = self.legacy_root / "state.json"
+        legacy_state_file.write_text(json.dumps({"active": "healthy-acc"}), encoding="utf-8")
+
+        desktop_before = self.engine.desktop_token_file.read_text(encoding="utf-8")
+        cli_before = self.engine.cli_token_file.read_text(encoding="utf-8")
+        active_before = self.engine.active_file.read_text(encoding="utf-8")
+        legacy_before = legacy_state_file.read_text(encoding="utf-8")
+
+        expected_url = "https://accounts.google.com/signin/continue?plt=GatePlt42&authuser=verify%40example.com"
+        err_403_verify = self._make_validation_required_http_error(
+            "https://accounts.google.com/signin/continue?plt=GatePlt42&authuser"
+        )
+
+        with patch("urllib.request.urlopen", side_effect=[err_403_verify]) as mock_urlopen, \
+             patch("agy_switcher.telemetry.QuotaClient.refresh_access_token") as mock_refresh, \
+             patch.object(self.engine, "restart_language_server") as mock_restart:
+            with self.assertRaises(AccountAuthError) as ctx:
+                self.engine.switch_tokens("verify-acc", restart_server=True, verify_auth=True)
+            self.assertEqual(mock_urlopen.call_count, 1)
+            mock_refresh.assert_not_called()
+            mock_restart.assert_not_called()
+
+        msg = str(ctx.exception)
+        self.assertIn("VALIDATION_REQUIRED", msg)
+        self.assertIn(expected_url, msg)
+        self.assertNotIn(f"{expected_url}.", msg)
+        self.assertIn("verify@example.com", msg)
+        self.assertIn("Incognito", msg)
+        self.assertNotIn("agy-switch login", msg)
+
+        # Zero mutation to live Desktop/CLI tokens, active marker, or legacy state.json
+        self.assertEqual(self.engine.desktop_token_file.read_text(encoding="utf-8"), desktop_before)
+        self.assertEqual(self.engine.cli_token_file.read_text(encoding="utf-8"), cli_before)
+        self.assertEqual(self.engine.active_file.read_text(encoding="utf-8"), active_before)
+        self.assertEqual(legacy_state_file.read_text(encoding="utf-8"), legacy_before)
+
+        # Safe quarantine persisted at 0600 without validation_url or plt=
+        raw_failover = self.engine.failover_state_file.read_text(encoding="utf-8")
+        self.assertEqual(stat.S_IMODE(self.engine.failover_state_file.stat().st_mode), 0o600)
+        self.assertNotIn("validation_url", raw_failover)
+        self.assertNotIn("plt=", raw_failover)
+        self.assertNotIn("accounts.google.com", raw_failover)
+        disk_state = json.loads(raw_failover)
+        self.assertEqual(disk_state["auth_errors"]["verify-acc"]["error_reason"], "VALIDATION_REQUIRED")
+        self.assertEqual(disk_state["auth_errors"]["verify-acc"]["error_type"], "auth")
+
+        # Post-refresh re-probe hitting 403 VALIDATION_REQUIRED also fails closed without mutating live targets
+        err_401 = urllib.error.HTTPError(
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+            401,
+            "Unauthorized",
+            email.message.Message(),
+            io.BytesIO(b"Unauthorized"),
+        )
+        refresh_ok = _MockHTTPResponse(
+            json.dumps({"access_token": "ya29.refreshed_stale_verify", "expires_in": 3600}).encode("utf-8")
+        )
+        err_403_reprobe = self._make_validation_required_http_error(
+            "https://accounts.google.com/signin/continue?plt=ReprobePlt7&authuser"
+        )
+        with patch("urllib.request.urlopen", side_effect=[err_401, refresh_ok, err_403_reprobe]) as mock_urlopen, \
+             patch.object(self.engine, "restart_language_server") as mock_restart:
+            with self.assertRaises(AccountAuthError) as reprobe_ctx:
+                self.engine.switch_tokens("stale-verify", restart_server=True, verify_auth=True)
+            self.assertEqual(mock_urlopen.call_count, 3)
+            mock_restart.assert_not_called()
+
+        self.assertIn(
+            "https://accounts.google.com/signin/continue?plt=ReprobePlt7&authuser=stale%40example.com",
+            str(reprobe_ctx.exception),
+        )
+        self.assertNotIn("agy-switch login", str(reprobe_ctx.exception))
+        self.assertEqual(self.engine.desktop_token_file.read_text(encoding="utf-8"), desktop_before)
+        self.assertEqual(self.engine.cli_token_file.read_text(encoding="utf-8"), cli_before)
+        self.assertEqual(self.engine.active_file.read_text(encoding="utf-8"), active_before)
+        stale_vault = json.loads((self.vault_dir / "accounts" / "stale-verify" / "token.json").read_text(encoding="utf-8"))
+        self.assertEqual(stale_vault["token"]["access_token"], "ya29.refreshed_stale_verify")
+        raw_after_reprobe = self.engine.failover_state_file.read_text(encoding="utf-8")
+        self.assertNotIn("plt=", raw_after_reprobe)
+        self.assertEqual(
+            json.loads(raw_after_reprobe)["auth_errors"]["stale-verify"]["error_reason"],
+            "VALIDATION_REQUIRED",
+        )
+
+    def test_auth_gate_verify_err_001_switch_tokens_validation_required_absent_or_untrusted_url(self) -> None:
+        """[AUTH-GATE-VERIFY-ERR-001] Absent or rejected validation_url fails closed advising 'agy-switch list --quota'."""
+        self._register_account("healthy-acc", "healthy@example.com")
+        self._register_account("verify-no-url", "nourl@example.com")
+        self._register_account("verify-no-email", None)
+
+        self.engine.switch_tokens("healthy-acc", restart_server=False)
+        legacy_state_file = self.legacy_root / "state.json"
+        legacy_state_file.write_text(json.dumps({"active": "healthy-acc"}), encoding="utf-8")
+
+        desktop_before = self.engine.desktop_token_file.read_text(encoding="utf-8")
+        cli_before = self.engine.cli_token_file.read_text(encoding="utf-8")
+        active_before = self.engine.active_file.read_text(encoding="utf-8")
+        legacy_before = legacy_state_file.read_text(encoding="utf-8")
+
+        # Case 1 & 2: absent URL and untrusted host URL via CloudCode HTTP 403
+        for case_label, raw_url in (
+            ("absent_url", None),
+            ("untrusted_host", "https://evil.example.com/phish?plt=BadPlt1"),
+        ):
+            with self.subTest(case=case_label):
+                self.engine.failover_state_file.unlink(missing_ok=True)
+                err_403 = self._make_validation_required_http_error(raw_url)
+                with patch("urllib.request.urlopen", side_effect=[err_403]), \
+                     patch.object(self.engine, "restart_language_server") as mock_restart:
+                    with self.assertRaises(AccountAuthError) as ctx:
+                        self.engine.switch_tokens("verify-no-url", restart_server=True, verify_auth=True)
+                    mock_restart.assert_not_called()
+
+                msg = str(ctx.exception)
+                self.assertIn("VALIDATION_REQUIRED", msg)
+                self.assertIn("agy-switch list --quota", msg)
+                self.assertNotIn("agy-switch login", msg)
+                self.assertNotIn("evil.example.com", msg)
+                self.assertEqual(self.engine.desktop_token_file.read_text(encoding="utf-8"), desktop_before)
+                self.assertEqual(self.engine.cli_token_file.read_text(encoding="utf-8"), cli_before)
+                self.assertEqual(self.engine.active_file.read_text(encoding="utf-8"), active_before)
+                self.assertEqual(legacy_state_file.read_text(encoding="utf-8"), legacy_before)
+                raw_failover = self.engine.failover_state_file.read_text(encoding="utf-8")
+                self.assertNotIn("validation_url", raw_failover)
+                self.assertNotIn("plt=", raw_failover)
+                self.assertEqual(
+                    json.loads(raw_failover)["auth_errors"]["verify-no-url"]["error_reason"],
+                    "VALIDATION_REQUIRED",
+                )
+
+        # Case 3: defense-in-depth when probe_account_auth is mocked directly with an untrusted URL
+        spoofed_probe = {
+            "ok": False,
+            "account": "verify-no-url",
+            "error": "HTTP Error 403: Forbidden (VALIDATION_REQUIRED)",
+            "error_type": "auth",
+            "error_reason": "VALIDATION_REQUIRED",
+            "validation_url": "https://evil.example.com/spoof",
+            "refreshed": False,
+            "fail_open": False,
+        }
+        with patch("agy_switcher.vault.probe_account_auth", return_value=spoofed_probe):
+            with self.assertRaises(AccountAuthError) as spoof_ctx:
+                self.engine.switch_tokens("verify-no-url", restart_server=False, verify_auth=True)
+        self.assertIn("agy-switch list --quota", str(spoof_ctx.exception))
+        self.assertNotIn("evil.example.com", str(spoof_ctx.exception))
+        self.assertNotIn("agy-switch login", str(spoof_ctx.exception))
+
+        # Case 4: allowlisted URL on an account without email identity emits URL with Incognito guidance
+        err_no_email = self._make_validation_required_http_error(
+            "https://accounts.google.com/signin/continue?plt=NoEmailPlt&authuser"
+        )
+        with patch("urllib.request.urlopen", side_effect=[err_no_email]):
+            with self.assertRaises(AccountAuthError) as no_email_ctx:
+                self.engine.switch_tokens("verify-no-email", restart_server=False, verify_auth=True)
+        no_email_msg = str(no_email_ctx.exception)
+        self.assertIn("https://accounts.google.com/signin/continue?plt=NoEmailPlt&authuser", no_email_msg)
+        self.assertIn("Incognito", no_email_msg)
+        self.assertNotIn("agy-switch login", no_email_msg)
+
+    def test_auth_gate_verify_edge_002_force_remains_fail_closed_and_skip_auth_check_switches(self) -> None:
+        """[AUTH-GATE-VERIFY-EDGE-002] force=True + verify_auth=True stays fail-closed while verify_auth=False switches cleanly."""
+        self._register_account("healthy-acc", "healthy@example.com")
+        self._register_account("verify-acc", "verify@example.com")
+
+        self.engine.switch_tokens("healthy-acc", restart_server=False)
+        legacy_state_file = self.legacy_root / "state.json"
+        legacy_state_file.write_text(json.dumps({"active": "healthy-acc"}), encoding="utf-8")
+
+        desktop_before = self.engine.desktop_token_file.read_text(encoding="utf-8")
+        cli_before = self.engine.cli_token_file.read_text(encoding="utf-8")
+        active_before = self.engine.active_file.read_text(encoding="utf-8")
+        legacy_before = legacy_state_file.read_text(encoding="utf-8")
+
+        # Case 1: force=True does NOT bypass verify_auth=True on VALIDATION_REQUIRED
+        err_403 = self._make_validation_required_http_error(
+            "https://accounts.google.com/signin/continue?plt=ForcePlt9&authuser"
+        )
+        with patch("urllib.request.urlopen", side_effect=[err_403]) as mock_urlopen, \
+             patch.object(self.engine, "restart_language_server") as mock_restart:
+            with self.assertRaises(AccountAuthError) as ctx:
+                self.engine.switch_tokens(
+                    "verify-acc",
+                    restart_server=True,
+                    force=True,
+                    verify_auth=True,
+                )
+            self.assertEqual(mock_urlopen.call_count, 1)
+            mock_restart.assert_not_called()
+
+        self.assertIn(
+            "https://accounts.google.com/signin/continue?plt=ForcePlt9&authuser=verify%40example.com",
+            str(ctx.exception),
+        )
+        self.assertNotIn("agy-switch login", str(ctx.exception))
+        self.assertEqual(self.engine.desktop_token_file.read_text(encoding="utf-8"), desktop_before)
+        self.assertEqual(self.engine.cli_token_file.read_text(encoding="utf-8"), cli_before)
+        self.assertEqual(self.engine.active_file.read_text(encoding="utf-8"), active_before)
+        self.assertEqual(legacy_state_file.read_text(encoding="utf-8"), legacy_before)
+        self.assertFalse(self.engine.pending_reload_file.exists())
+
+        # Case 2: verify_auth=False (--skip-auth-check) skips probing and switches cleanly
+        with patch("urllib.request.urlopen", side_effect=AssertionError("HTTP probe must not be called")) as mock_urlopen:
+            res = self.engine.switch_tokens(
+                "verify-acc",
+                restart_server=False,
+                force=False,
+                verify_auth=False,
+            )
+            mock_urlopen.assert_not_called()
+
+        self.assertEqual(res["active"], "verify-acc")
+        self.assertEqual(res["email"], "verify@example.com")
+        self.assertEqual(self.engine.get_active_name(), "verify-acc")
+        desktop_after = json.loads(self.engine.desktop_token_file.read_text(encoding="utf-8"))
+        cli_after = json.loads(self.engine.cli_token_file.read_text(encoding="utf-8"))
+        self.assertEqual(desktop_after["token"]["access_token"], "ya29.sample_token_for_verify@example.com")
+        self.assertEqual(cli_after["token"]["access_token"], "ya29.sample_token_for_verify@example.com")
 
 
 if __name__ == "__main__":
