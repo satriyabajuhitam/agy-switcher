@@ -1638,8 +1638,12 @@ def _classify_probe_failure(client: Any, exc: Exception | None = None) -> tuple[
 
     raw_err = getattr(client, "last_error", None)
     err_msg = raw_err if isinstance(raw_err, str) and raw_err else "Fetch failed"
+    raw_reason = getattr(client, "last_error_reason", None)
+    clean_reason = raw_reason.strip() if isinstance(raw_reason, str) else ""
     clean_type = _normalize_error_type(getattr(client, "last_error_type", None))
-    if clean_type == "http":
+    if clean_reason == VALIDATION_REQUIRED_REASON:
+        err_type = "auth"
+    elif clean_type == "http":
         err_type = _classify_http_error_message(err_msg)
     elif clean_type:
         err_type = clean_type
@@ -1767,6 +1771,54 @@ def _build_fail_open_probe_verdict(
     }
 
 
+def _is_validation_required_client(client: object) -> bool:
+    """Returns True when client's thread-local last_error_reason is VALIDATION_REQUIRED."""
+    raw_reason = getattr(client, "last_error_reason", None)
+    return isinstance(raw_reason, str) and raw_reason.strip() == VALIDATION_REQUIRED_REASON
+
+
+def _resolve_normalized_validation_url(
+    engine: object,
+    account: dict[str, Any] | str,
+    acc_name: str,
+    raw_url: object,
+) -> str | None:
+    """Resolves Token Identity email and normalizes a raw validation URL if allowlisted."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    acc_email = _resolve_account_email_for_validation(engine, account, acc_name)
+    return normalize_validation_url(raw_url, email=acc_email)
+
+
+def _build_validation_required_probe_verdict(
+    engine: object,
+    acc_name: str,
+    client: object,
+    err_msg: str,
+    *,
+    refreshed: bool,
+) -> AuthProbeResult:
+    """Builds a fail-closed AuthProbeResult for HTTP 403 VALIDATION_REQUIRED with ephemeral URL."""
+    verdict: AuthProbeResult = {
+        "ok": False,
+        "account": acc_name,
+        "error": err_msg,
+        "error_type": "auth",
+        "error_reason": VALIDATION_REQUIRED_REASON,
+        "refreshed": refreshed,
+        "fail_open": False,
+    }
+    normalized_url = _resolve_normalized_validation_url(
+        engine,
+        acc_name,
+        acc_name,
+        getattr(client, "last_validation_url", None),
+    )
+    if normalized_url is not None:
+        verdict["validation_url"] = normalized_url
+    return verdict
+
+
 def probe_account_auth(
     engine: AuthProbeEngine,
     account_name: str,
@@ -1824,6 +1876,15 @@ def probe_account_auth(
             stage_label="probe",
         )
 
+    if _is_validation_required_client(client):
+        return _build_validation_required_probe_verdict(
+            engine,
+            acc_name,
+            client,
+            err_msg,
+            refreshed=False,
+        )
+
     if not refresh_token:
         return {
             "ok": False,
@@ -1877,6 +1938,14 @@ def probe_account_auth(
         }
 
     if retry_err_type == "auth":
+        if _is_validation_required_client(client):
+            return _build_validation_required_probe_verdict(
+                engine,
+                acc_name,
+                client,
+                retry_err_msg,
+                refreshed=True,
+            )
         return {
             "ok": False,
             "account": acc_name,
@@ -1968,12 +2037,14 @@ def fetch_account_quota(
         raw_reason = getattr(client, "last_error_reason", None)
         if isinstance(raw_reason, str) and raw_reason.strip():
             error_payload["error_reason"] = raw_reason.strip()
-        raw_validation_url = getattr(client, "last_validation_url", None)
-        if isinstance(raw_validation_url, str) and raw_validation_url.strip():
-            resolved_email = _resolve_account_email_for_validation(engine, account, acc_name)
-            targeted_url = normalize_validation_url(raw_validation_url, email=resolved_email)
-            if targeted_url is not None:
-                error_payload["validation_url"] = targeted_url
+        targeted_url = _resolve_normalized_validation_url(
+            engine,
+            account,
+            acc_name,
+            getattr(client, "last_validation_url", None),
+        )
+        if targeted_url is not None:
+            error_payload["validation_url"] = targeted_url
         return acc_name, error_payload
     except Exception as e:
         err_str, err_type = _classify_probe_failure(client, exc=e)
@@ -2070,6 +2141,45 @@ def _build_cached_gemini_fallback(cached_acc: Mapping[str, object]) -> dict[str,
     return gemini_copy
 
 
+def _is_validation_required_payload(payload: object) -> bool:
+    """Returns True when a live telemetry payload carries error_reason == VALIDATION_REQUIRED."""
+    if not isinstance(payload, dict):
+        return False
+    raw_reason = payload.get("error_reason")
+    return isinstance(raw_reason, str) and raw_reason.strip() == VALIDATION_REQUIRED_REASON
+
+
+def _build_validation_required_quota_payload(
+    engine: object,
+    account: dict[str, Any],
+    acc_name: str,
+    live_q: dict[str, Any],
+) -> dict[str, Any]:
+    """Builds live VALIDATION_REQUIRED quota metadata without cached fallback or disk persistence."""
+    raw_err = live_q.get("error")
+    err_msg = (
+        raw_err.strip()
+        if isinstance(raw_err, str) and raw_err.strip()
+        else f"HTTP Error 403: Forbidden ({VALIDATION_REQUIRED_REASON})"
+    )
+    payload: dict[str, Any] = {
+        "gemini": None,
+        "claude": None,
+        "error": err_msg,
+        "error_type": "auth",
+        "error_reason": VALIDATION_REQUIRED_REASON,
+    }
+    normalized_url = _resolve_normalized_validation_url(
+        engine,
+        account,
+        acc_name,
+        live_q.get("validation_url"),
+    )
+    if normalized_url is not None:
+        payload["validation_url"] = normalized_url
+    return payload
+
+
 def run_quota_pipeline(
     engine: Any,
     data: dict[str, Any] | None,
@@ -2104,7 +2214,12 @@ def run_quota_pipeline(
     # 2. Extract valid quotas and merge into cache
     valid_quotas: dict[str, Any] = {}
     for name, q in raw_quotas.items():
-        if isinstance(q, dict) and not q.get("error") and (q.get("gemini")):
+        if (
+            isinstance(q, dict)
+            and not q.get("error")
+            and not _is_validation_required_payload(q)
+            and q.get("gemini")
+        ):
             valid_quotas[name] = q
 
     if valid_quotas:
@@ -2133,13 +2248,23 @@ def run_quota_pipeline(
             else {}
         )
 
+        is_validation_required = _is_validation_required_payload(live_q)
         has_live_models = (
-            isinstance(live_q, dict)
+            not is_validation_required
+            and isinstance(live_q, dict)
             and not live_q.get("error")
-            and (live_q.get("gemini"))
+            and bool(live_q.get("gemini"))
         )
 
-        if has_live_models:
+        if is_validation_required and isinstance(live_q, dict):
+            acc["quota"] = _build_validation_required_quota_payload(
+                engine,
+                acc,
+                acc_name,
+                live_q,
+            )
+        elif has_live_models:
+            assert isinstance(live_q, dict)
             # Live telemetry succeeded: retain valid gemini model keys
             new_quota: dict[str, Any] = {}
             if isinstance(live_q.get("gemini"), dict):
