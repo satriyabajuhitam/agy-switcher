@@ -15,14 +15,17 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import tempfile
 import time
 from typing import Any, Mapping, cast
+from urllib.parse import unquote_plus, urlencode, urlsplit, urlunsplit
 
 from agy_switcher.exceptions import InvalidTokenError
 from agy_switcher.models import (
+    ALLOWED_VALIDATION_HOST,
     DEFAULT_PENDING_RELOAD_TTL_SECONDS,
     PendingReloadPayload,
     TokenIdentity,
@@ -505,6 +508,95 @@ def enqueue_pending_reload_fail_safe(
         return False
 
 
+_VALIDATION_URL_RE = re.compile(
+    r"https?://accounts\.google\.com(?::\d+)?[^\s\"'`<>)\]}]*",
+    re.IGNORECASE,
+)
+_PLT_CONTINUATION_RE = re.compile(
+    r"(?:[?&]|(?<![A-Za-z0-9_]))plt=[^\s\"'`<>)\]}]*",
+    re.IGNORECASE,
+)
+_TRAILING_PROSE_PUNCTUATION = ".,;:!?"
+
+
+def _contains_ascii_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _replace_preserving_trailing_punctuation(match: re.Match[str]) -> str:
+    """Replaces a matched secret substring with [REDACTED] while preserving trailing prose punctuation."""
+    matched = match.group(0)
+    idx = len(matched)
+    while idx > 0 and matched[idx - 1] in _TRAILING_PROSE_PUNCTUATION:
+        idx -= 1
+    return f"[REDACTED]{matched[idx:]}"
+
+
+def normalize_validation_url(raw_url: str | None, email: str | None = None) -> str | None:
+    """Validates an allowlisted Google verification URL and optionally binds authuser."""
+    if not isinstance(raw_url, str) or not raw_url:
+        return None
+    if _contains_ascii_control_chars(raw_url):
+        return None
+    candidate = raw_url.strip()
+    if not candidate:
+        return None
+
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
+
+    if parsed.scheme.lower() != "https":
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+
+    hostname = parsed.hostname
+    if hostname is None or hostname.lower() != ALLOWED_VALIDATION_HOST:
+        return None
+
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and port != 443:
+        return None
+    if ":" in parsed.netloc and port is None:
+        return None
+
+    if not isinstance(email, str) or _contains_ascii_control_chars(email):
+        return urlunsplit(("https", ALLOWED_VALIDATION_HOST, parsed.path, parsed.query, parsed.fragment))
+    trimmed_email = email.strip()
+    if not trimmed_email:
+        return urlunsplit(("https", ALLOWED_VALIDATION_HOST, parsed.path, parsed.query, parsed.fragment))
+
+    kept_parts: list[str] = []
+    if parsed.query:
+        for part in parsed.query.split("&"):
+            if not part:
+                continue
+            raw_key = part.split("=", 1)[0]
+            if unquote_plus(raw_key).lower() == "authuser":
+                continue
+            kept_parts.append(part)
+
+    kept_parts.append(urlencode([("authuser", trimmed_email)]))
+    normalized_query = "&".join(kept_parts)
+    return urlunsplit(("https", ALLOWED_VALIDATION_HOST, parsed.path, normalized_query, parsed.fragment))
+
+
+def scrub_validation_urls(text: str) -> str:
+    """Strips embedded Google verification URLs and plt= continuation tokens from text."""
+    if not isinstance(text, str):
+        return ""
+    if not text:
+        return text
+    scrubbed = _VALIDATION_URL_RE.sub(_replace_preserving_trailing_punctuation, text)
+    scrubbed = _PLT_CONTINUATION_RE.sub(_replace_preserving_trailing_punctuation, scrubbed)
+    return scrubbed
+
+
 __all__ = [
     "_atomic_write_file",
     "_atomic_write_json",
@@ -524,4 +616,6 @@ __all__ = [
     "check_token_dict",
     "check_token_file",
     "read_latest_jsonl_record",
+    "normalize_validation_url",
+    "scrub_validation_urls",
 ]
