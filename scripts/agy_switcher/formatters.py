@@ -13,7 +13,11 @@ import re
 import time
 from typing import Any, Mapping
 
-from agy_switcher.models import VALIDATION_REQUIRED_REASON, DiagnosticReport
+from agy_switcher.models import (
+    VALIDATION_REQUIRED_REASON,
+    DiagnosticReport,
+    is_validation_required_reason,
+)
 from agy_switcher.security import normalize_validation_url
 
 
@@ -258,20 +262,15 @@ def _resolve_cached_at(
     return None
 
 
-def _is_validation_required_reason(value: object) -> bool:
-    """Returns True when value matches the canonical VALIDATION_REQUIRED reason token."""
-    return isinstance(value, str) and value.strip() == VALIDATION_REQUIRED_REASON
-
-
 def _is_live_validation_required(acc: Mapping[str, Any], model: str = "gemini") -> bool:
     """Returns True when an account's live quota payload carries error_reason == VALIDATION_REQUIRED."""
     raw_quota = acc.get("quota")
     if not isinstance(raw_quota, dict):
         return False
-    if _is_validation_required_reason(raw_quota.get("error_reason")):
+    if is_validation_required_reason(raw_quota.get("error_reason")):
         return True
     model_data = raw_quota.get(_normalize_target_model(model))
-    if isinstance(model_data, dict) and _is_validation_required_reason(model_data.get("error_reason")):
+    if isinstance(model_data, dict) and is_validation_required_reason(model_data.get("error_reason")):
         return True
     return False
 
@@ -303,7 +302,7 @@ def _extract_live_validation_url(acc: Mapping[str, Any], model: str = "gemini") 
 def _is_auth_error_validation_required(acc: Mapping[str, Any]) -> bool:
     """Returns True when persisted auth_error metadata carries error_reason == VALIDATION_REQUIRED."""
     raw_auth_err = acc.get("auth_error")
-    return isinstance(raw_auth_err, dict) and _is_validation_required_reason(raw_auth_err.get("error_reason"))
+    return isinstance(raw_auth_err, dict) and is_validation_required_reason(raw_auth_err.get("error_reason"))
 
 
 def _format_model_quota_summary(

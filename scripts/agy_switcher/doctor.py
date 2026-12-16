@@ -25,6 +25,7 @@ from agy_switcher.models import (
     DiagnosticItem,
     DiagnosticReport,
     VALIDATION_REQUIRED_REASON,
+    is_validation_required_reason,
 )
 from agy_switcher.security import (
     _atomic_write_file,
@@ -589,38 +590,26 @@ class DoctorEngine:
             can_fix=False,
         )
 
-    def _load_verification_quarantined_accounts(self) -> set[str]:
-        """Returns quarantined aliases whose auth_errors error_reason is exactly VALIDATION_REQUIRED."""
+    def _load_quarantine_state(self) -> tuple[set[str], set[str]]:
+        """Reads quarantined aliases and VALIDATION_REQUIRED subset from cache/failover_state.json once."""
         loaded, _ = read_json_dict_safe(self.cache_dir / "failover_state.json")
         if loaded is None:
-            return set()
+            return set(), set()
+
         raw_auth_errors: object = loaded.get("auth_errors")
         if not isinstance(raw_auth_errors, dict):
-            return set()
-        result: set[str] = set()
+            return set(), set()
+
+        all_quarantined: set[str] = set()
+        verification_quarantined: set[str] = set()
         for alias, detail in raw_auth_errors.items():
             if not (isinstance(alias, str) and alias.strip() and isinstance(detail, dict)):
                 continue
-            reason: object = detail.get("error_reason")
-            if isinstance(reason, str) and reason.strip() == VALIDATION_REQUIRED_REASON:
-                result.add(alias.strip())
-        return result
-
-    def _load_quarantined_accounts(self) -> set[str]:
-        """Reads quarantined account aliases from cache/failover_state.json['auth_errors'] safely."""
-        loaded, _ = read_json_dict_safe(self.cache_dir / "failover_state.json")
-        if loaded is None:
-            return set()
-
-        raw_auth_errors: object = loaded.get("auth_errors")
-        if not isinstance(raw_auth_errors, dict):
-            return set()
-
-        quarantined: set[str] = set()
-        for alias, detail in raw_auth_errors.items():
-            if isinstance(alias, str) and alias.strip() and isinstance(detail, dict):
-                quarantined.add(alias.strip())
-        return quarantined
+            clean_alias = alias.strip()
+            all_quarantined.add(clean_alias)
+            if is_validation_required_reason(detail.get("error_reason")):
+                verification_quarantined.add(clean_alias)
+        return all_quarantined, verification_quarantined
 
     def _check_token_integrity(self) -> DiagnosticItem:
         """Layer 2: Validates OAuth token JSON schema, extracts JWT identity, and detects expired tokens."""
@@ -686,8 +675,7 @@ class DoctorEngine:
                 can_fix=False,
             )
 
-        quarantined_accounts = self._load_quarantined_accounts()
-        verification_accounts = self._load_verification_quarantined_accounts()
+        quarantined_accounts, verification_accounts = self._load_quarantine_state()
 
         permission_denied_accounts: list[tuple[str, str, str]] = []
         corrupt_accounts: list[tuple[str, str]] = []

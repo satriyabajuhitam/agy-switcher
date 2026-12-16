@@ -3782,5 +3782,79 @@ class TestCLIPostLoginVerify(unittest.TestCase):
         self.assertNotIn("Spoof1", spoof_out)
 
 
+class TestCLIVerifyQuotaJson(unittest.TestCase):
+    """[VERIFY-CLI-001] End-to-end CLI JSON tests for 403 VALIDATION_REQUIRED telemetry."""
+
+    def test_verify_cli_001_list_quota_and_quota_json_emit_validation_url_without_cache_leak(self) -> None:
+        """[VERIFY-CLI-001] list --quota --json and quota --json emit error_reason + validation_url and never persist plt=."""
+        raw_validation_url = (
+            "https://accounts.google.com/signin/continue"
+            "?sarp=1&scc=1&plt=CliPlt1&flowName=GlifWebSignIn&authuser"
+        )
+        expected_validation_url = (
+            "https://accounts.google.com/signin/continue"
+            "?sarp=1&scc=1&plt=CliPlt1&flowName=GlifWebSignIn&authuser=blocked%40example.com"
+        )
+
+        def _raise_validation_required(req, timeout=None):
+            raise TestCLIPostLoginVerify._make_validation_required_http_error(raw_validation_url)
+
+        for argv in (["list", "--quota", "--json"], ["quota", "--json"]):
+            with self.subTest(argv=argv):
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    base = Path(tmp_dir)
+                    real_engine = AgySwitchEngine(
+                        vault_dir=base / ".antigravity-vault",
+                        gemini_dir=base / ".gemini",
+                        legacy_root=base / ".agy-cli-manager",
+                    )
+                    acc_dir = real_engine.accounts_dir / "blocked-acc"
+                    acc_dir.mkdir(parents=True, exist_ok=True)
+                    token_payload = TestCLIPostLoginVerify._make_token_payload(
+                        "blocked@example.com",
+                        access_token="ya29.blocked_cli",
+                    )
+                    (acc_dir / "token.json").write_text(json.dumps(token_payload), encoding="utf-8")
+                    real_engine.active_file.write_text("blocked-acc\n", encoding="utf-8")
+
+                    real_engine.cache_dir.mkdir(parents=True, exist_ok=True)
+                    real_engine.cache_file.write_text(
+                        json.dumps({
+                            "timestamp": 1700000000.0,
+                            "accounts": {
+                                "blocked-acc": {
+                                    "gemini": {"quota": 85, "reset_time": 1700005000},
+                                    "cached_at": 1700000000.0,
+                                }
+                            },
+                        }),
+                        encoding="utf-8",
+                    )
+
+                    stdout_buf = io.StringIO()
+                    stderr_buf = io.StringIO()
+                    with patch("sys.stdout", stdout_buf), \
+                         patch("sys.stderr", stderr_buf), \
+                         patch("urllib.request.urlopen", side_effect=_raise_validation_required):
+                        rc = main(argv, engine=real_engine)
+
+                    self.assertEqual(rc, 0)
+                    parsed = json.loads(stdout_buf.getvalue())
+                    accounts = {acc["name"]: acc for acc in parsed["accounts"]}
+                    self.assertIn("blocked-acc", accounts)
+                    quota = accounts["blocked-acc"]["quota"]
+                    self.assertIsNone(quota.get("gemini"))
+                    self.assertEqual(quota.get("error_type"), "auth")
+                    self.assertEqual(quota.get("error_reason"), "VALIDATION_REQUIRED")
+                    self.assertEqual(quota.get("validation_url"), expected_validation_url)
+                    self.assertIn("plt=CliPlt1", quota["validation_url"])
+                    self.assertTrue(quota["validation_url"].endswith("authuser=blocked%40example.com"))
+
+                    cache_raw = real_engine.cache_file.read_text(encoding="utf-8")
+                    self.assertNotIn("validation_url", cache_raw)
+                    self.assertNotIn("plt=", cache_raw)
+                    self.assertNotIn("accounts.google.com", cache_raw)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -32,6 +32,11 @@ VALIDATION_REQUIRED_REASON: str = "VALIDATION_REQUIRED"
 ALLOWED_VALIDATION_HOST: str = "accounts.google.com"
 
 
+def is_validation_required_reason(value: object) -> bool:
+    """Returns True when value matches the canonical VALIDATION_REQUIRED reason token."""
+    return isinstance(value, str) and value.strip() == VALIDATION_REQUIRED_REASON
+
+
 @dataclass
 class DiagnosticItem:
     """Represents a single diagnostic inspection finding across the 5 doctor layers."""
@@ -319,6 +324,7 @@ __all__ = [
     "DEFAULT_PENDING_RELOAD_TTL_SECONDS",
     "VALIDATION_REQUIRED_REASON",
     "ALLOWED_VALIDATION_HOST",
+    "is_validation_required_reason",
     "DiagnosticItem",
     "DiagnosticReport",
     "QuotaStatus",

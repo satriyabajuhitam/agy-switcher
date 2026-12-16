@@ -31,6 +31,8 @@ from agy_switcher.models import (
     DEFAULT_PENDING_RELOAD_TTL_SECONDS,
     FleetQuotaSummary,
     RotationResult,
+    VALIDATION_REQUIRED_REASON,
+    is_validation_required_reason,
 )
 from agy_switcher.rotation import RotationEngine
 from agy_switcher.security import enqueue_pending_reload_fail_safe, resolve_token_email
@@ -644,12 +646,7 @@ def get_accounts(engine: AgySwitchEngine | None = None) -> list[AccountInfo]:
     return result
 
 
-_VALIDATION_REQUIRED_REASON = "VALIDATION_REQUIRED"
 _VERIFICATION_REMEDIATION = "Run 'agy-switch list --quota' locally to obtain a fresh verification link."
-
-
-def _is_validation_required_reason(value: object) -> bool:
-    return isinstance(value, str) and value.strip() == _VALIDATION_REQUIRED_REASON
 
 
 def _collect_quarantined_verification_required(engine: Any) -> set[str]:
@@ -671,7 +668,7 @@ def _collect_quarantined_verification_required(engine: Any) -> set[str]:
             if isinstance(alias, str)
             and alias.strip()
             and isinstance(entry, dict)
-            and _is_validation_required_reason(entry.get("error_reason"))
+            and is_validation_required_reason(entry.get("error_reason"))
         }
     except Exception:
         return set()
@@ -694,7 +691,7 @@ def _collect_live_verification_required(pipeline_result: object) -> set[str]:
             isinstance(name, str)
             and name.strip()
             and isinstance(quota, dict)
-            and _is_validation_required_reason(quota.get("error_reason"))
+            and is_validation_required_reason(quota.get("error_reason"))
         ):
             names.add(name.strip())
     return names
@@ -950,7 +947,7 @@ def get_fleet_quota_summary(
         if acc_name in verification_required_names:
             fleet_accounts[acc_name] = {
                 "status": "verification_required",
-                "error_reason": _VALIDATION_REQUIRED_REASON,
+                "error_reason": VALIDATION_REQUIRED_REASON,
                 "remediation": _VERIFICATION_REMEDIATION,
             }
 

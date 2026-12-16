@@ -22,6 +22,7 @@ from agy_switcher.models import (
     DEFAULT_PENDING_RELOAD_TTL_SECONDS,
     VALIDATION_REQUIRED_REASON,
     QuotaStatus,
+    is_validation_required_reason,
 )
 from agy_switcher.security import enqueue_pending_reload_fail_safe, scrub_validation_urls
 from agy_switcher.telemetry import (
@@ -158,18 +159,14 @@ def _scrub_text(value: object) -> str:
 
 def _is_validation_required_payload(payload: object) -> bool:
     """Returns True when a probe payload carries error_reason == VALIDATION_REQUIRED."""
-    if not isinstance(payload, dict):
-        return False
-    raw_reason = payload.get("error_reason")
-    return isinstance(raw_reason, str) and raw_reason.strip().upper() == VALIDATION_REQUIRED_REASON
+    return isinstance(payload, dict) and is_validation_required_reason(payload.get("error_reason"))
 
 
 def _is_validation_required_probe(active_quota: object, client: object) -> bool:
     """Returns True when a Tier 2 probe hit the Account Verification Gate (payload or client.last_error_reason)."""
-    if _is_validation_required_payload(active_quota):
-        return True
-    raw_reason = getattr(client, "last_error_reason", None)
-    return isinstance(raw_reason, str) and raw_reason.strip().upper() == VALIDATION_REQUIRED_REASON
+    return _is_validation_required_payload(active_quota) or is_validation_required_reason(
+        getattr(client, "last_error_reason", None)
+    )
 
 
 def _is_schema_drift_probe(active_quota: object, client: object) -> bool:

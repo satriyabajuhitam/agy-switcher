@@ -30,6 +30,7 @@ from agy_switcher.models import (
     ALLOWED_VALIDATION_HOST as ALLOWED_VALIDATION_HOST,
     AuthProbeResult,
     VALIDATION_REQUIRED_REASON as VALIDATION_REQUIRED_REASON,
+    is_validation_required_reason,
 )
 from agy_switcher.security import (
     is_safe_account_alias,
@@ -1639,9 +1640,8 @@ def _classify_probe_failure(client: Any, exc: Exception | None = None) -> tuple[
     raw_err = getattr(client, "last_error", None)
     err_msg = raw_err if isinstance(raw_err, str) and raw_err else "Fetch failed"
     raw_reason = getattr(client, "last_error_reason", None)
-    clean_reason = raw_reason.strip() if isinstance(raw_reason, str) else ""
     clean_type = _normalize_error_type(getattr(client, "last_error_type", None))
-    if clean_reason == VALIDATION_REQUIRED_REASON:
+    if is_validation_required_reason(raw_reason):
         err_type = "auth"
     elif clean_type == "http":
         err_type = _classify_http_error_message(err_msg)
@@ -1773,13 +1773,12 @@ def _build_fail_open_probe_verdict(
 
 def _is_validation_required_client(client: object) -> bool:
     """Returns True when client's thread-local last_error_reason is VALIDATION_REQUIRED."""
-    raw_reason = getattr(client, "last_error_reason", None)
-    return isinstance(raw_reason, str) and raw_reason.strip() == VALIDATION_REQUIRED_REASON
+    return is_validation_required_reason(getattr(client, "last_error_reason", None))
 
 
 def _resolve_normalized_validation_url(
     engine: object,
-    account: dict[str, Any] | str,
+    account: Mapping[str, object] | str,
     acc_name: str,
     raw_url: object,
 ) -> str | None:
@@ -1966,11 +1965,11 @@ def probe_account_auth(
 
 def _resolve_account_email_for_validation(
     engine: object,
-    account: dict[str, Any] | str,
+    account: Mapping[str, object] | str,
     acc_name: str,
 ) -> str | None:
     """Resolves Token Identity email for validation URL authuser binding without network I/O."""
-    if isinstance(account, dict):
+    if isinstance(account, Mapping):
         raw_email = account.get("email")
         if isinstance(raw_email, str) and raw_email.strip():
             return raw_email.strip()
@@ -1985,16 +1984,17 @@ def _resolve_account_email_for_validation(
 
 
 def fetch_account_quota(
-    engine: Any,
-    account: dict[str, Any] | str,
+    engine: object,
+    account: Mapping[str, object] | str,
     client: QuotaClient | None = None,
-) -> tuple[str, dict[str, Any]]:
+) -> tuple[str, dict[str, object]]:
     """Fetches quota for a single account from CloudCode API.
 
     Returns a tuple of (account_name, quota_dict).
     """
-    if isinstance(account, dict):
-        acc_name = account.get("name", "")
+    if isinstance(account, Mapping):
+        raw_name = account.get("name", "")
+        acc_name = raw_name if isinstance(raw_name, str) else (str(raw_name) if raw_name is not None else "")
     else:
         acc_name = str(account)
 
@@ -2004,7 +2004,8 @@ def fetch_account_quota(
     if client is None:
         client = _get_quota_client_class()(timeout=2.0, engine=engine)
 
-    tokens = engine.get_account_tokens(acc_name) if hasattr(engine, "get_account_tokens") else None
+    get_tokens = getattr(engine, "get_account_tokens", None)
+    tokens = get_tokens(acc_name) if callable(get_tokens) else None
     if not tokens or not tokens.get("access_token"):
         return acc_name, {"error": "No token", "error_type": "auth"}
 
@@ -2031,9 +2032,9 @@ def fetch_account_quota(
                 clear_auth_error = getattr(engine, "clear_auth_error", None)
                 if callable(clear_auth_error):
                     clear_auth_error(acc_name)
-            return acc_name, quota_res
+            return acc_name, dict(quota_res)
         err_msg, err_type = _classify_probe_failure(client, exc=None)
-        error_payload: dict[str, Any] = {"error": err_msg, "error_type": err_type}
+        error_payload: dict[str, object] = {"error": err_msg, "error_type": err_type}
         raw_reason = getattr(client, "last_error_reason", None)
         if isinstance(raw_reason, str) and raw_reason.strip():
             error_payload["error_reason"] = raw_reason.strip()
@@ -2052,11 +2053,11 @@ def fetch_account_quota(
 
 
 def fetch_all_accounts_quota(
-    engine: Any,
-    accounts: Sequence[dict[str, Any] | str],
+    engine: object,
+    accounts: Sequence[Mapping[str, object] | str],
     client: QuotaClient | None = None,
     max_workers: int = 5,
-) -> dict[str, dict[str, Any]]:
+) -> dict[str, dict[str, object]]:
     """Concurrently fetches quota for multiple accounts using ThreadPoolExecutor."""
     if client is None:
         client = _get_quota_client_class()(timeout=2.0, engine=engine)
@@ -2070,7 +2071,10 @@ def fetch_all_accounts_quota(
             executor.submit(fetch_one, engine, acc, client)
             for acc in accounts
         ]
-        return dict(f.result() for f in concurrent.futures.as_completed(futures))
+        return cast(
+            dict[str, dict[str, object]],
+            dict(f.result() for f in concurrent.futures.as_completed(futures)),
+        )
 
 
 def sort_accounts_by_quota(
@@ -2143,10 +2147,7 @@ def _build_cached_gemini_fallback(cached_acc: Mapping[str, object]) -> dict[str,
 
 def _is_validation_required_payload(payload: object) -> bool:
     """Returns True when a live telemetry payload carries error_reason == VALIDATION_REQUIRED."""
-    if not isinstance(payload, dict):
-        return False
-    raw_reason = payload.get("error_reason")
-    return isinstance(raw_reason, str) and raw_reason.strip() == VALIDATION_REQUIRED_REASON
+    return isinstance(payload, dict) and is_validation_required_reason(payload.get("error_reason"))
 
 
 def _build_validation_required_quota_payload(
