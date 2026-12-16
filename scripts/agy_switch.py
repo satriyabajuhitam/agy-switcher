@@ -505,6 +505,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
 __all__ = [
     # Layer 0
     "DEFAULT_PENDING_RELOAD_TTL_SECONDS",
+    "VALIDATION_REQUIRED_REASON",
+    "ALLOWED_VALIDATION_HOST",
     "AgySwitchError",
     "InvalidTokenError",
     "AccountNotFoundError",
@@ -579,6 +581,7 @@ __all__ = [
     "validate_token_file",
     "check_token_dict",
     "check_token_file",
+    "normalize_validation_url",
     "RotationEngine",
     "DoctorEngine",
     "run_doctor",

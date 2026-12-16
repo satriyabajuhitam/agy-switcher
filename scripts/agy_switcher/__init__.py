@@ -22,6 +22,8 @@ _EXPORTS: dict[str, str] = {
     "AccountAuthError": "agy_switcher.exceptions",
     # Layer 0: Models
     "DEFAULT_PENDING_RELOAD_TTL_SECONDS": "agy_switcher.models",
+    "VALIDATION_REQUIRED_REASON": "agy_switcher.models",
+    "ALLOWED_VALIDATION_HOST": "agy_switcher.models",
     "DiagnosticItem": "agy_switcher.models",
     "DiagnosticReport": "agy_switcher.models",
     "QuotaStatus": "agy_switcher.models",
@@ -46,6 +48,7 @@ _EXPORTS: dict[str, str] = {
     "validate_token_file": "agy_switcher.security",
     "check_token_dict": "agy_switcher.security",
     "check_token_file": "agy_switcher.security",
+    "normalize_validation_url": "agy_switcher.security",
     # Layer 1: Supervisor
     "ProcessSupervisor": "agy_switcher.supervisor",
     # Layer 1: Formatters

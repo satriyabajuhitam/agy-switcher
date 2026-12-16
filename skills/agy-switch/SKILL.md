@@ -80,6 +80,17 @@ Or to let the engine auto-rotate based on intelligent thresholds:
 2. When invoked mid-turn, `switch --auto` safely completes a Disk-Only Swap and writes `cache/pending_reload.json` (TTL 1800s (30m)) so `LogWatcher` reloads `language_server` at the Safe Turn Boundary—never pass `--force-restart-now` or kill `language_server` mid-turn.
 3. Inform the user that the rotation engine has evaluated the quotas and selected the optimal account based on `cache_optimized`, `drain_window`, and `imminent_reset` heuristics. If CLI output notes that `LogWatcher` is inactive, advise the user to reload the Desktop server after the turn completes.
 
+### Procedure E: When an account encounters `403 VALIDATION_REQUIRED` (**Account Verification Gate**)
+1. **Recognize the Gate**: Treat `Verification Required (403)` (`403 VALIDATION_REQUIRED`) as a Google interactive account verification checkpoint—not a broken or revoked OAuth token. **NEVER** advise running `agy-switch login` (or `agy-switch login <alias>`) to resolve `403 VALIDATION_REQUIRED`.
+2. **Forward the Targeted Verification URL Verbatim**: Extract the complete **Targeted Verification URL** from live `agy-switch` output (`list --quota`, `switch`, or `login`) and forward it **verbatim** to the user, explicitly preserving the `authuser=<email>` query parameter.
+   - **NEVER** strip `authuser=<email>` or truncate any query parameters (`plt=...`, `authuser=...`).
+   - **NEVER** copy a raw blank `&authuser` URL when an account email-bound URL is provided.
+   - **Scope Strictly to Blocked Accounts**: Continue following `Procedure B` so healthy account quota bullet lines omit email addresses in chat and use zero Markdown tables; emit `authuser=<email>` verification URLs **strictly** for accounts encountering `403 VALIDATION_REQUIRED`.
+3. **Browser Guidance & Missing-Email Fallback**:
+   - Advise the user to open the URL in the target Google account's browser profile or an **Incognito/Private Window**, and complete Google's verification prompt.
+   - **Missing-Email Fallback**: If the account's **Token Identity** email is unavailable (so `authuser` is not bound to an email), you **must** instruct the user to open the verification URL in an **Incognito/Private Window** and sign in explicitly to the target Google account.
+4. **Confirm Clearance**: After the user completes verification, re-run `~/.local/bin/agy-switch list --quota` to confirm the account clears quarantine and reports live quota.
+
 ---
 
 ## 3. Negative Constraints (What NOT To Do)
