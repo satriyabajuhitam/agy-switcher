@@ -132,6 +132,14 @@ _Avoid_: Blind prod fallback, cross-env failover, synthetic quota override
 The offline and fallback presentation contract for cached quotas that preserves granular window buckets (`5h` and `weekly`) alongside relative cache age derived from `cached_at`, surfacing staleness directly while remaining backward-compatible when metadata is absent.
 _Avoid_: Opaque cached badge, stripped cache view, hidden staleness
 
+**Account Verification Gate**:
+An upstream CloudCode HTTP 403 `PERMISSION_DENIED` checkpoint (`reason: "VALIDATION_REQUIRED"`) requiring interactive Google account verification before quota telemetry or inference is permitted, distinct from OAuth token revocation or corruption.
+_Avoid_: Broken token, generic 403 error, auth corruption
+
+**Targeted Verification URL**:
+An ephemeral, domain-verified Google account verification link (`https://accounts.google.com/...`) derived from a live Account Verification Gate response whose `authuser` parameter is bound to the account's Token Identity email so multi-account browsers evaluate the exact target account.
+_Avoid_: Raw validation URL, cached verify link, generic auth link
+
 
 
 
