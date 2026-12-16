@@ -11,7 +11,7 @@ Does not import Layer 3 (hook) or Layer 4 (cli).
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -72,11 +72,15 @@ from agy_switcher.security import (
     validate_token_file,
 )
 from agy_switcher.supervisor import ProcessSupervisor
+from agy_switcher import telemetry as _telemetry_mod
 from agy_switcher.telemetry import (
+    QuotaClient,
     _parse_timestamp_defensive,
     normalize_model_name,
     probe_account_auth,
 )
+
+_ORIGINAL_QUOTA_CLIENT = QuotaClient
 from agy_switcher.doctor import DoctorEngine
 
 DEFAULT_VAULT_DIR = Path.home() / ".antigravity-vault"
@@ -1720,6 +1724,72 @@ class AgySwitchEngine:
         except (subprocess.TimeoutExpired, OSError, KeyboardInterrupt):
             pass
 
+    def _build_post_login_quota_client(self) -> QuotaClient:
+        """Instantiates QuotaClient(timeout=2.0, engine=self) honoring dynamic test mocks."""
+        mod = sys.modules.get("agy_switch")
+        if mod is not None:
+            agy_qc = getattr(mod, "QuotaClient", None)
+            if agy_qc is not None and agy_qc is not _ORIGINAL_QUOTA_CLIENT:
+                return cast(QuotaClient, agy_qc(timeout=2.0, engine=self))
+        if QuotaClient is not _ORIGINAL_QUOTA_CLIENT:
+            cls = QuotaClient
+        else:
+            cls = _telemetry_mod.QuotaClient
+        return cls(timeout=2.0, engine=self)
+
+    def _probe_post_login_verification(
+        self,
+        account_name: str,
+        token_data: Mapping[str, Any],
+        email: str | None,
+    ) -> tuple[bool, str | None]:
+        """Executes a single fast fail-open CloudCode probe after login_account() persists tokens."""
+        token_obj = token_data.get("token")
+        raw_token = token_obj.get("access_token") if isinstance(token_obj, dict) else None
+        access_token = raw_token.strip() if isinstance(raw_token, str) else ""
+        if not access_token:
+            return False, None
+
+        client = self._build_post_login_quota_client()
+        try:
+            with redirect_stderr(io.StringIO()):
+                quota_res = client.fetch_quota(access_token, refresh_token=None)
+        except Exception:
+            return False, None
+
+        raw_reason = getattr(client, "last_error_reason", None)
+        if (not isinstance(raw_reason, str) or not raw_reason.strip()) and isinstance(quota_res, dict):
+            raw_reason = quota_res.get("error_reason")
+        err_reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
+
+        if err_reason != VALIDATION_REQUIRED_REASON:
+            return False, None
+
+        raw_err = getattr(client, "last_error", None)
+        if (not isinstance(raw_err, str) or not raw_err.strip()) and isinstance(quota_res, dict):
+            raw_err = quota_res.get("error")
+        probe_err = (
+            raw_err.strip()
+            if isinstance(raw_err, str) and raw_err.strip()
+            else f"HTTP Error 403: Forbidden ({VALIDATION_REQUIRED_REASON})"
+        )
+        self.record_auth_error(
+            account_name,
+            error=probe_err,
+            error_type="auth",
+            error_reason=VALIDATION_REQUIRED_REASON,
+        )
+
+        raw_url = getattr(client, "last_validation_url", None)
+        if (not isinstance(raw_url, str) or not raw_url.strip()) and isinstance(quota_res, dict):
+            raw_url = quota_res.get("validation_url")
+        normalized_url = (
+            normalize_validation_url(raw_url, email=email)
+            if isinstance(raw_url, str)
+            else None
+        )
+        return True, normalized_url
+
     def login_account(
         self,
         name: str,
@@ -1790,11 +1860,18 @@ class AgySwitchEngine:
             token_data = self.validate_token_file(token_file)
             email = self._persist_registered_account(acc_dir, token_data)
             self.clear_auth_error(clean_name)
+            verification_required, validation_url = self._probe_post_login_verification(
+                clean_name,
+                token_data,
+                email,
+            )
 
             return {
                 "name": clean_name,
                 "email": email,
                 "status": "standby",
+                "verification_required": verification_required,
+                "validation_url": validation_url,
             }
 
     def has_account(self, name: str) -> bool:

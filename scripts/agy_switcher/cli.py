@@ -30,7 +30,13 @@ from agy_switcher.formatters import (
     format_diagnostic_report,
     format_status_report,
 )
-from agy_switcher.models import DiagnosticItem, DiagnosticReport, QuotaStatus
+from agy_switcher.models import (
+    VALIDATION_REQUIRED_REASON,
+    DiagnosticItem,
+    DiagnosticReport,
+    QuotaStatus,
+)
+from agy_switcher.security import normalize_validation_url
 from agy_switcher.telemetry import (
     QuotaClient,
     fetch_all_accounts_quota,
@@ -366,12 +372,21 @@ def handle_login(args: argparse.Namespace, engine: AgySwitchEngine) -> int:
             timeout=args.timeout,
             force=force,
         )
-        email_info = f" ({res['email']})" if res.get("email") else ""
+        account_name = str(res["name"])
+        raw_email = res.get("email")
+        account_email = raw_email.strip() if isinstance(raw_email, str) and raw_email.strip() else None
+        email_info = f" ({account_email})" if account_email else ""
         print(
-            f"[agy-switch] Account '{res['name']}'{email_info} successfully logged in and saved to vault."
+            f"[agy-switch] Account '{account_name}'{email_info} successfully logged in and saved to vault."
         )
-        print(f"  - Status: Standby (Run 'agy-switch switch {res['name']}' to activate)")
-        print(f"  - Vault : {engine.accounts_dir / res['name'] / 'token.json'}")
+        print(f"  - Status: Standby (Run 'agy-switch switch {account_name}' to activate)")
+        print(f"  - Vault : {engine.accounts_dir / account_name / 'token.json'}")
+        if res.get("verification_required"):
+            _print_login_verification_warning(
+                account_name=account_name,
+                account_email=account_email,
+                raw_validation_url=res.get("validation_url"),
+            )
         return 0
     except KeyboardInterrupt:
         print("Error: Login process interrupted by user.", file=sys.stderr)
@@ -379,6 +394,50 @@ def handle_login(args: argparse.Namespace, engine: AgySwitchEngine) -> int:
     except AgySwitchError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
+
+
+def _print_login_verification_warning(
+    account_name: str,
+    account_email: str | None,
+    raw_validation_url: object,
+) -> None:
+    """Prints interactive verification guidance when post-login probe detects VALIDATION_REQUIRED."""
+    safe_url = (
+        normalize_validation_url(raw_validation_url, email=account_email)
+        if isinstance(raw_validation_url, str)
+        else None
+    )
+    print(
+        f"Warning: Account '{account_name}' requires Google account verification "
+        f"(403 {VALIDATION_REQUIRED_REASON})."
+    )
+    if safe_url is not None:
+        print(f"  - Verify at: {safe_url}")
+        if account_email is not None:
+            print(
+                f"  - Action   : Open this URL in the browser profile for {account_email} "
+                "(or an Incognito/Private Window), complete Google verification, then retry."
+            )
+        else:
+            print(
+                "  - Action   : Email identity is absent; open this URL in an "
+                "Incognito/Private Window and sign in to the target Google account, "
+                "complete Google verification, then retry."
+            )
+        return
+
+    if account_email is not None:
+        print(
+            "  - Action   : Run 'agy-switch list --quota' to obtain a fresh verification link, "
+            f"open it in the browser profile for {account_email} (or an Incognito/Private Window), "
+            "complete Google verification, then retry."
+        )
+    else:
+        print(
+            "  - Action   : Run 'agy-switch list --quota' to obtain a fresh verification link, "
+            "open it in an Incognito/Private Window and sign in to the target Google account, "
+            "complete Google verification, then retry."
+        )
 
 
 def _format_cli_error(msg: str) -> str:

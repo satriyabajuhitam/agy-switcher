@@ -192,6 +192,8 @@ class TestAgySwitchEngine(unittest.TestCase):
             return _StubLoginProcess(returncode=0)
 
         with patch.object(self.engine, "resolve_agy_binary", return_value="/bin/mock_agy"), \
+             patch.object(self.engine.supervisor, "get_cloud_code_endpoint", return_value=None), \
+             patch("agy_switcher.telemetry.QuotaClient.fetch_quota", return_value={}), \
              patch("subprocess.Popen", side_effect=mock_popen):
             return self.engine.login_account(alias, force=True)
 
@@ -234,7 +236,13 @@ class TestAgySwitchEngine(unittest.TestCase):
                 else:
                     self.assertEqual(
                         result,
-                        {"name": alias, "email": "userinfo@example.com", "status": "standby"},
+                        {
+                            "name": alias,
+                            "email": "userinfo@example.com",
+                            "status": "standby",
+                            "verification_required": False,
+                            "validation_url": None,
+                        },
                     )
 
     def test_add_account_and_login_skip_userinfo_when_id_token_email_present(self) -> None:
@@ -291,7 +299,16 @@ class TestAgySwitchEngine(unittest.TestCase):
                     if method == "add_account":
                         self.assertEqual(result, {"name": alias, "email": None})
                     else:
-                        self.assertEqual(result, {"name": alias, "email": None, "status": "standby"})
+                        self.assertEqual(
+                            result,
+                            {
+                                "name": alias,
+                                "email": None,
+                                "status": "standby",
+                                "verification_required": False,
+                                "validation_url": None,
+                            },
+                        )
 
     def test_add_account_and_login_skip_userinfo_when_id_token_has_email(self) -> None:
         """Registration resolves existing id_token JWT email without calling Google UserInfo."""
@@ -313,7 +330,13 @@ class TestAgySwitchEngine(unittest.TestCase):
                 else:
                     self.assertEqual(
                         result,
-                        {"name": alias, "email": "jwt_user@example.com", "status": "standby"},
+                        {
+                            "name": alias,
+                            "email": "jwt_user@example.com",
+                            "status": "standby",
+                            "verification_required": False,
+                            "validation_url": None,
+                        },
                     )
 
     def test_add_account_and_login_userinfo_fallback_when_jwt_lacks_email_claim(self) -> None:
@@ -341,7 +364,13 @@ class TestAgySwitchEngine(unittest.TestCase):
                 else:
                     self.assertEqual(
                         result,
-                        {"name": alias, "email": "from_userinfo@example.com", "status": "standby"},
+                        {
+                            "name": alias,
+                            "email": "from_userinfo@example.com",
+                            "status": "standby",
+                            "verification_required": False,
+                            "validation_url": None,
+                        },
                     )
 
     def test_add_account_and_login_userinfo_incomplete_read_and_control_char_token_degrade(self) -> None:
@@ -376,7 +405,16 @@ class TestAgySwitchEngine(unittest.TestCase):
                 if method == "add_account":
                     self.assertEqual(result, {"name": alias, "email": None})
                 else:
-                    self.assertEqual(result, {"name": alias, "email": None, "status": "standby"})
+                    self.assertEqual(
+                        result,
+                        {
+                            "name": alias,
+                            "email": None,
+                            "status": "standby",
+                            "verification_required": False,
+                            "validation_url": None,
+                        },
+                    )
 
         ctrl_payload = make_token_payload_without_identity(access_token="ya29.bad\r\nX-Injected: 1")
         with patch("urllib.request.urlopen") as mock_urlopen:
@@ -461,7 +499,16 @@ class TestAgySwitchEngine(unittest.TestCase):
                     if method == "add_account":
                         self.assertEqual(result, {"name": alias, "email": None})
                     else:
-                        self.assertEqual(result, {"name": alias, "email": None, "status": "standby"})
+                        self.assertEqual(
+                            result,
+                            {
+                                "name": alias,
+                                "email": None,
+                                "status": "standby",
+                                "verification_required": False,
+                                "validation_url": None,
+                            },
+                        )
 
         # Pre-populated invalid id_token_email values are stripped across all registration methods
         invalid_presets: list[tuple[str, object]] = [
@@ -485,7 +532,16 @@ class TestAgySwitchEngine(unittest.TestCase):
                     if method == "add_account":
                         self.assertEqual(result, {"name": alias, "email": None})
                     else:
-                        self.assertEqual(result, {"name": alias, "email": None, "status": "standby"})
+                        self.assertEqual(
+                            result,
+                            {
+                                "name": alias,
+                                "email": None,
+                                "status": "standby",
+                                "verification_required": False,
+                                "validation_url": None,
+                            },
+                        )
 
     def test_fetch_google_userinfo_email_rejects_invalid_url_scheme_and_netloc(self) -> None:
         """_fetch_google_userinfo_email rejects non-HTTP(S) schemes or empty netloc before urlopen."""
@@ -987,6 +1043,7 @@ class TestAgySwitchEngine(unittest.TestCase):
             return _mock_popen
 
         with patch("builtins.input", return_value="y") as mock_input, \
+             patch.object(self.engine.supervisor, "get_cloud_code_endpoint", return_value=None), \
              patch.object(self.engine, "resolve_agy_binary", return_value="/bin/mock_agy") as mock_resolve, \
              patch("subprocess.Popen", side_effect=make_jetski_popen(jetski_confirm_payload)) as mock_popen:
             res_confirm = self.engine.login_account("existing-acc", force=False)
@@ -1004,6 +1061,7 @@ class TestAgySwitchEngine(unittest.TestCase):
         )
 
         with patch("builtins.input") as mock_input_force, \
+             patch.object(self.engine.supervisor, "get_cloud_code_endpoint", return_value=None), \
              patch.object(self.engine, "resolve_agy_binary", return_value="/bin/mock_agy") as mock_resolve_force, \
              patch("subprocess.Popen", side_effect=make_jetski_popen(jetski_force_payload)) as mock_popen_force:
             res_force = self.engine.login_account("existing-acc", force=True)
