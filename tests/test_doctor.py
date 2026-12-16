@@ -2833,5 +2833,109 @@ class TestDoctorCLIIntegration(unittest.TestCase):
             self.assertEqual(item.status, "PASS")
 
 
+class TestDoctorVerifyQuarantine(unittest.TestCase):
+    """Layer 2 VALIDATION_REQUIRED quarantine diagnostics (Ticket 07)."""
+
+    setUp = TestDoctorCLIIntegration.setUp
+    tearDown = TestDoctorCLIIntegration.tearDown
+    _setup_pristine_environment = TestDoctorCLIIntegration._setup_pristine_environment
+
+    def _add_account(self, name: str) -> None:
+        acc_dir = self.vault_dir / "accounts" / name
+        acc_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(acc_dir, 0o700)
+        tok_path = acc_dir / "token.json"
+        tok_path.write_text(json.dumps(create_sample_token(email=f"{name}@example.com")), encoding="utf-8")
+        os.chmod(tok_path, 0o600)
+
+    def _quarantine(self, errors: dict) -> None:
+        f = self.vault_dir / "cache" / "failover_state.json"
+        f.write_text(json.dumps({"last_failover": None, "auth_errors": errors}), encoding="utf-8")
+        os.chmod(f, 0o600)
+
+    @staticmethod
+    def _err(reason: object) -> dict:
+        return {"timestamp": 1791201000.0, "error": "HTTP 403", "error_type": "auth", "error_reason": reason}
+
+    def _token_item(self, report):
+        return next(i for i in report.items if i.category == "token_integrity")
+
+    def test_verify_active_fail(self) -> None:
+        """[DOCTOR-VERIFY-001] Active VALIDATION_REQUIRED quarantine fails with list --quota advice."""
+        self._setup_pristine_environment()
+        self._add_account("verify-acc")
+        self.engine.set_active_name("verify-acc")
+        self._quarantine({"verify-acc": self._err("VALIDATION_REQUIRED")})
+        report = self.engine.run_diagnostics()
+        item = self._token_item(report)
+        self.assertEqual(item.status, "FAIL")
+        self.assertFalse(item.can_fix)
+        self.assertEqual(report.exit_code, 2)
+        self.assertIn("'verify-acc'", item.message)
+        self.assertIn("VALIDATION_REQUIRED", item.message)
+        self.assertIn("'agy-switch list --quota'", item.message)
+        self.assertNotIn("agy-switch login verify-acc", item.message)
+        out = format_diagnostic_report(report)
+        self.assertNotIn("agy-switch login verify-acc", out)
+        self.assertNotIn("agy-switch login <alias>", out)
+        self.assertIn("agy-switch list --quota", out)
+
+    def test_verify_standby_warn(self) -> None:
+        """[DOCTOR-VERIFY-002] Standby VALIDATION_REQUIRED quarantine warns with list --quota advice."""
+        self._setup_pristine_environment()
+        self._add_account("verify-acc")
+        self._quarantine({"verify-acc": self._err("VALIDATION_REQUIRED")})
+        report = self.engine.run_diagnostics()
+        item = self._token_item(report)
+        self.assertEqual(item.status, "WARN")
+        self.assertFalse(item.can_fix)
+        self.assertEqual(report.exit_code, 1)
+        self.assertIn("'verify-acc'", item.message)
+        self.assertIn("VALIDATION_REQUIRED", item.message)
+        self.assertIn("'agy-switch list --quota'", item.message)
+        self.assertNotIn("agy-switch login", item.message)
+        out = format_diagnostic_report(report)
+        self.assertNotIn("agy-switch login", out)
+
+    def test_verify_unexpected_reason_falls_back_to_login(self) -> None:
+        """[DOCTOR-VERIFY-ERR-001] Non-string/unexpected error_reason falls back to login advice."""
+        for reason in (12345, None, "OTHER"):
+            with self.subTest(reason=reason):
+                shutil.rmtree(self.vault_dir, ignore_errors=True)
+                self._setup_pristine_environment()
+                self._add_account("standby-acc")
+                self._quarantine({"standby-acc": self._err(reason)})
+                report = self.engine.run_diagnostics()
+                item = self._token_item(report)
+                self.assertEqual(item.status, "WARN")
+                self.assertIn("'agy-switch login standby-acc'", item.message)
+                self.assertNotIn("list --quota", item.message)
+                self.assertIn("agy-switch login standby-acc", format_diagnostic_report(report))
+
+    def test_verify_mixed_standby_separates_advice(self) -> None:
+        """[DOCTOR-VERIFY-EDGE-001] Mixed standby quarantine separates verify and login advice."""
+        self._setup_pristine_environment()
+        self._add_account("verify-acc")
+        self._add_account("revoked-acc")
+        self._quarantine(
+            {
+                "verify-acc": self._err("VALIDATION_REQUIRED"),
+                "revoked-acc": {"timestamp": 1.0, "error": "invalid_grant", "error_type": "auth"},
+            }
+        )
+        report = self.engine.run_diagnostics()
+        item = self._token_item(report)
+        self.assertEqual(item.status, "WARN")
+        self.assertEqual(report.exit_code, 1)
+        self.assertIn("'agy-switch list --quota'", item.message)
+        self.assertIn("'agy-switch login revoked-acc'", item.message)
+        self.assertNotIn("agy-switch login verify-acc", item.message)
+        out = format_diagnostic_report(report)
+        self.assertIn("agy-switch list --quota", out)
+        self.assertIn("agy-switch login revoked-acc", out)
+        self.assertNotIn("agy-switch login verify-acc", out)
+        self.assertNotIn("agy-switch login <alias>", out)
+
+
 if __name__ == "__main__":
     unittest.main()
