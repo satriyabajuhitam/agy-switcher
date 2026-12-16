@@ -30,7 +30,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Iterable, Iterator, Sequence, cast
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, cast
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -53,6 +53,7 @@ from agy_switcher.models import (
     PendingReloadPayload,
     TargetSyncSnapshot,
     TokenSyncStatus,
+    VALIDATION_REQUIRED_REASON,
 )
 from agy_switcher.security import (
     _atomic_write_file,
@@ -60,10 +61,12 @@ from agy_switcher.security import (
     extract_email_from_jwt,
     extract_token_identity,
     is_safe_account_alias,
+    normalize_validation_url,
     parse_pending_reload_payload,
     read_json_dict_nofollow,
     read_json_dict_safe,
     resolve_token_email,
+    scrub_validation_urls,
     token_credentials_match,
     validate_token_dict,
     validate_token_file,
@@ -95,26 +98,83 @@ def _coerce_positive_timestamp(timestamp: float | int | None) -> float:
     return val
 
 
+def _strip_validation_url_keys(entry: Mapping[str, object]) -> dict[str, object]:
+    """Returns a shallow dict copy with any validation_url keys stripped (case-insensitive)."""
+    return {
+        k: v
+        for k, v in entry.items()
+        if not (isinstance(k, str) and k.strip().lower() == "validation_url")
+    }
+
+
 def _normalize_failover_state(raw: dict[str, object] | None) -> FailoverStateDict:
-    """Normalizes raw failover state payload into canonical schema."""
+    """Normalizes raw failover state payload into canonical schema without ephemeral URLs."""
     last_failover: LastFailoverEntry | None = None
     auth_errors: dict[str, AuthErrorEntry] = {}
 
     if isinstance(raw, dict):
         raw_lf = raw.get("last_failover")
         if isinstance(raw_lf, dict) and raw_lf:
-            last_failover = cast(LastFailoverEntry, dict(raw_lf))
+            cleaned_lf = _strip_validation_url_keys(raw_lf)
+            if isinstance(cleaned_lf.get("reason"), str):
+                cleaned_lf["reason"] = scrub_validation_urls(cast(str, cleaned_lf["reason"]))
+            if cleaned_lf:
+                last_failover = cast(LastFailoverEntry, cleaned_lf)
 
         raw_ae = raw.get("auth_errors")
         if isinstance(raw_ae, dict):
             for key, val in raw_ae.items():
                 if isinstance(key, str) and key.strip() and isinstance(val, dict):
-                    auth_errors[key.strip()] = cast(AuthErrorEntry, dict(val))
+                    cleaned_ae = _strip_validation_url_keys(val)
+                    if isinstance(cleaned_ae.get("error"), str):
+                        cleaned_ae["error"] = scrub_validation_urls(cast(str, cleaned_ae["error"]))
+                    if "error_reason" in cleaned_ae:
+                        raw_reason = cleaned_ae.get("error_reason")
+                        if isinstance(raw_reason, str) and raw_reason.strip():
+                            scrubbed_reason = scrub_validation_urls(raw_reason.strip()).strip()
+                            if scrubbed_reason:
+                                cleaned_ae["error_reason"] = scrubbed_reason
+                            else:
+                                cleaned_ae.pop("error_reason", None)
+                        else:
+                            cleaned_ae.pop("error_reason", None)
+                    auth_errors[key.strip()] = cast(AuthErrorEntry, cleaned_ae)
 
     return {
         "last_failover": last_failover,
         "auth_errors": auth_errors,
     }
+
+
+def _build_validation_required_switch_error(
+    account_name: str,
+    validation_url: str | None,
+    email: str | None,
+) -> str:
+    """Builds a user-actionable AccountAuthError message for 403 VALIDATION_REQUIRED."""
+    header = (
+        f"Account '{account_name}' requires Google account verification "
+        f"(403 {VALIDATION_REQUIRED_REASON})."
+    )
+    if validation_url:
+        if email:
+            guidance = (
+                f"Open this URL in the browser profile for {email} "
+                "(or an Incognito/Private Window), complete Google verification, then retry."
+            )
+        else:
+            guidance = (
+                "Open this URL in an Incognito/Private Window and sign in to the target "
+                "Google account, complete Google verification, then retry."
+            )
+        return f"{header}\nVerify at: {validation_url}\n{guidance}"
+
+    return (
+        f"{header} No valid verification URL was returned. "
+        "Run `agy-switch list --quota` to obtain a fresh verification link, "
+        "complete Google verification in the target account's browser profile or an "
+        "Incognito/Private Window, then retry."
+    )
 
 
 def _clean_email_str(value: object) -> str | None:
@@ -811,6 +871,7 @@ class AgySwitchEngine:
         error: str = "Authentication failed",
         error_type: str = "auth",
         timestamp: float | None = None,
+        error_reason: str | None = None,
     ) -> FailoverStateDict:
         """Records an account auth error quarantine entry atomically at mode 0600."""
         with self._failover_lock:
@@ -819,14 +880,21 @@ class AgySwitchEngine:
             alias = account_name.strip() if isinstance(account_name, str) else ""
             if not alias:
                 return state
-            err_msg = error.strip() if isinstance(error, str) and error.strip() else "Authentication failed"
-            err_type = error_type.strip() if isinstance(error_type, str) and error_type.strip() else "auth"
+            raw_err = error.strip() if isinstance(error, str) and error.strip() else "Authentication failed"
+            err_msg = scrub_validation_urls(raw_err).strip() or "Authentication failed"
+            raw_type = error_type.strip() if isinstance(error_type, str) and error_type.strip() else "auth"
+            err_type = scrub_validation_urls(raw_type).strip() or "auth"
             ts = _coerce_positive_timestamp(timestamp)
-            state["auth_errors"][alias] = {
+            entry: AuthErrorEntry = {
                 "timestamp": ts,
                 "error": err_msg,
                 "error_type": err_type,
             }
+            if isinstance(error_reason, str) and error_reason.strip():
+                clean_reason = scrub_validation_urls(error_reason.strip()).strip()
+                if clean_reason:
+                    entry["error_reason"] = clean_reason
+            state["auth_errors"][alias] = entry
             self._write_failover_state_unlocked(state)
             return state
 
@@ -857,12 +925,14 @@ class AgySwitchEngine:
         with self._failover_lock:
             raw, _ = read_json_dict_safe(self.failover_state_file)
             state = _normalize_failover_state(raw)
+            raw_reason = reason.strip() if isinstance(reason, str) else ""
+            clean_reason = scrub_validation_urls(raw_reason).strip() if raw_reason else ""
             state["last_failover"] = {
                 "timestamp": _coerce_positive_timestamp(timestamp),
                 "from_account": from_account.strip() if isinstance(from_account, str) else "",
                 "to_account": to_account.strip() if isinstance(to_account, str) else "",
                 "trigger": trigger.strip() if isinstance(trigger, str) else "",
-                "reason": reason.strip() if isinstance(reason, str) else "",
+                "reason": clean_reason,
             }
             self._write_failover_state_unlocked(state)
             return state
@@ -1155,7 +1225,9 @@ class AgySwitchEngine:
                 }
                 auth_err = auth_errors.get(name)
                 if isinstance(auth_err, dict) and auth_err:
-                    entry["auth_error"] = dict(auth_err)
+                    cleaned_auth_err = _strip_validation_url_keys(auth_err)
+                    if cleaned_auth_err:
+                        entry["auth_error"] = cleaned_auth_err
 
                 accounts.append(entry)
 
@@ -1208,7 +1280,31 @@ class AgySwitchEngine:
             if not probe_res.get("ok"):
                 err_detail = str(probe_res.get("error") or "CloudCode authentication rejected")
                 err_type = str(probe_res.get("error_type") or "auth")
-                self.record_auth_error(clean_name, error=err_detail, error_type=err_type)
+                raw_reason = probe_res.get("error_reason")
+                err_reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
+                if err_reason == VALIDATION_REQUIRED_REASON:
+                    self.record_auth_error(
+                        clean_name,
+                        error=err_detail,
+                        error_type="auth",
+                        error_reason=VALIDATION_REQUIRED_REASON,
+                    )
+                    token_email = resolve_token_email(token_data)
+                    raw_validation_url = probe_res.get("validation_url")
+                    validation_url = (
+                        normalize_validation_url(raw_validation_url, email=token_email)
+                        if isinstance(raw_validation_url, str)
+                        else None
+                    )
+                    raise AccountAuthError(
+                        _build_validation_required_switch_error(clean_name, validation_url, token_email)
+                    )
+                self.record_auth_error(
+                    clean_name,
+                    error=err_detail,
+                    error_type=err_type,
+                    error_reason=err_reason,
+                )
                 raise AccountAuthError(
                     f"Account '{clean_name}' failed pre-flight authentication ({err_detail}). "
                     f"Run `agy-switch login {clean_name}` to re-authenticate."
